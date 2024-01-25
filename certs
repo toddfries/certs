@@ -1,0 +1,98 @@
+#!/usr/bin/perl
+
+# Copyright (c) 2024 Todd T. Fries <todd@fries.net>
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+use strict;
+use warnings;
+
+use ReadConf;
+use Date::Manip;
+
+our $opt_c = $ENV{'HOME'}."/.config/certs/conf";
+our $opt_s = "check";
+
+my $r = ReadConf->new();
+my $config = $r->readconf($opt_c);
+if (!defined($config)) {
+	die "could not open config file %s", $opt_c;
+}
+
+if (!defined($config->{${opt_s}})) {
+	die "section %s not found in config file %s", $opt_s, $opt_c;
+}
+my @certlist;
+my $count = 0;
+foreach my $c (keys %{$config->{${opt_s}}}) {
+	my $val = $config->{${opt_s}}->{$c};
+	if ($val > 0) {
+		push @certlist, $c;
+	}
+	# XXX temp limit while debugging
+	#if ($count++>3) {
+	#	last;
+	#}
+}
+
+my $cinfo = { };
+my $cmaxlen = 0;
+foreach my $c (@certlist) {
+	#printf "open cert '%s'\n", $c;
+	#printf STDERR "open cert '%s'\n", $c;
+	if (!open(C,"showcert $c|")) {
+		die "showcert $c failed: $?";
+	}
+	my $adate;
+	my $cn;
+	while(<C>) {
+		chomp;
+		my $line = $_;
+		if ($line =~ /Not After\s+:\s+(.*)$/) {
+			$adate = $1;
+			next;
+		}
+		if ($line =~ /Subject:.*CN=(.*)$/) {
+			$cn = $1;
+			last;
+		}
+	}
+	if (!defined($adate) || !defined($cn)) {
+		next;
+	}
+	my $tmpdate = Date::Manip::Date->new();
+	my $derr = $tmpdate->parse($adate);
+	if ($derr > 0) {
+		die "Parsing '%s' got err '%s'", $adate, $tmpdate->err();
+	}
+	$cinfo->{$c}->{adate} = $adate;
+	$cinfo->{$c}->{cn} = $cn;
+	#$cinfo->{$c}->{date} = $tmpdate;
+	$cinfo->{$c}->{sec} = $tmpdate->printf("%s");
+	my $clen = length($c);
+	if ($clen > $cmaxlen) {
+		$cmaxlen = $clen;
+	}
+}
+
+my $clen = $cmaxlen;
+my $format = "%".${clen}."s %s %s\n";
+
+foreach my $c (sort {
+		my $seca = $cinfo->{"$a"}->{sec};
+		my $secb = $cinfo->{"$b"}->{sec};
+		$seca <=> $secb;
+	}
+	keys %{$cinfo}) {
+	printf $format, $c, $cinfo->{$c}->{adate}, $cinfo->{$c}->{cn};
+}
