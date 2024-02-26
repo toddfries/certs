@@ -19,9 +19,13 @@ use warnings;
 
 use ReadConf;
 use Date::Manip;
+use Getopt::Std;
 
 our $opt_c = $ENV{'HOME'}."/.config/certs/conf";
 our $opt_s = "check";
+our $opt_r;
+
+getopts('c:s:r:');
 
 my $r = ReadConf->new();
 my $config = $r->readconf($opt_c);
@@ -32,10 +36,17 @@ if (!defined($config)) {
 if (!defined($config->{${opt_s}})) {
 	die "section %s not found in config file %s", $opt_s, $opt_c;
 }
+
+my $now = Date::Manip::Date->new('now');
 my @certlist;
 my $count = 0;
 foreach my $c (keys %{$config->{${opt_s}}}) {
 	my $val = $config->{${opt_s}}->{$c};
+	if (defined($opt_r)) {
+		if (! ($c =~ /${opt_r}/)) {
+			next;
+		}
+	}
 	if ($val > 0) {
 		push @certlist, $c;
 	}
@@ -46,7 +57,6 @@ foreach my $c (keys %{$config->{${opt_s}}}) {
 }
 
 my $cinfo = { };
-my $cmaxlen = 0;
 foreach my $c (@certlist) {
 	#printf "open cert '%s'\n", $c;
 	#printf STDERR "open cert '%s'\n", $c;
@@ -54,12 +64,17 @@ foreach my $c (@certlist) {
 		die "showcert $c failed: $?";
 	}
 	my $adate;
+	my $bdate;
 	my $cn;
 	while(<C>) {
 		chomp;
 		my $line = $_;
 		if ($line =~ /Not After\s+:\s+(.*)$/) {
 			$adate = $1;
+			next;
+		}
+		if ($line =~ /Not Before\s?:\s+(.*)$/) {
+			$bdate = $1;
 			next;
 		}
 		if ($line =~ /Subject:.*CN=(.*)$/) {
@@ -73,20 +88,27 @@ foreach my $c (@certlist) {
 	my $tmpdate = Date::Manip::Date->new();
 	my $derr = $tmpdate->parse($adate);
 	if ($derr > 0) {
-		die "Parsing '%s' got err '%s'", $adate, $tmpdate->err();
+		die sprintf("Parsing '%s' got err '%s'", $adate, $tmpdate->err());
 	}
-	$cinfo->{$c}->{adate} = $adate;
-	$cinfo->{$c}->{cn} = $cn;
-	#$cinfo->{$c}->{date} = $tmpdate;
+	my $delta = $now->calc($tmpdate);
+	my $indays = $delta->printf("%.1dhm");
+	$cinfo->{$c}->{adate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
+	$cinfo->{$c}->{addays} = $indays;
 	$cinfo->{$c}->{sec} = $tmpdate->printf("%s");
-	my $clen = length($c);
-	if ($clen > $cmaxlen) {
-		$cmaxlen = $clen;
+
+	$derr = $tmpdate->parse($bdate);
+	if ($derr > 0) {
+		die sprintf("Parsing '%s' got err '%s'", $bdate, $tmpdate->err());
 	}
+	$cinfo->{$c}->{bdate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
+	$cinfo->{$c}->{cn} = $cn;
+	$cinfo->{$c}->{togo} = time() - $cinfo->{$c}->{sec};
 }
 
-my $clen = $cmaxlen;
-my $format = "%".${clen}."s %s %s\n";
+my $header = "%4s %19s %19s %s\n";
+my $format = "%4d %19s %19s %s\n";
+
+printf $header, "Days", "1st Valid", "Last Valid", "Subject";
 
 foreach my $c (sort {
 		my $seca = $cinfo->{"$a"}->{sec};
@@ -94,5 +116,6 @@ foreach my $c (sort {
 		$seca <=> $secb;
 	}
 	keys %{$cinfo}) {
-	printf $format, $c, $cinfo->{$c}->{adate}, $cinfo->{$c}->{cn};
+
+	printf $format, $cinfo->{$c}->{addays}, $cinfo->{$c}->{bdate}, $cinfo->{$c}->{adate}, $cinfo->{$c}->{cn};
 }
