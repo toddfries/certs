@@ -105,17 +105,21 @@ foreach my $c (@certlist) {
 	$cinfo->{$c}->{togo} = time() - $cinfo->{$c}->{sec};
 }
 
-my $header = "%4s %19s %19s %s\n";
-my $format = "%4d %19s %19s %s\n";
+my $header = "%4s %19s %19s %s (%s)\n";
+my $format = "%4d %19s %19s %s (%s)\n";
 
-printf $header, "Days", "1st Valid", "Last Valid", "Subject";
+printf $header, "Days", "1st Valid", "Last Valid", "Subject", "Host";
 
 foreach my $c (sort {
 		my $seca = $cinfo->{"$a"}->{sec};
 		my $secb = $cinfo->{"$b"}->{sec};
-		$seca <=> $secb;
+		if ($seca == $secb) {
+			$cinfo->{$a}->{cn} cmp $cinfo->{$b}->{cn}
+		} else {
+			$seca <=> $secb;
+		}
 	}
 	keys %{$cinfo}) {
 
-	printf $format, $cinfo->{$c}->{addays}, $cinfo->{$c}->{bdate}, $cinfo->{$c}->{adate}, $cinfo->{$c}->{cn};
+	printf $format, $cinfo->{$c}->{addays}, $cinfo->{$c}->{bdate}, $cinfo->{$c}->{adate}, $cinfo->{$c}->{cn}, $c;
 }
