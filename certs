@@ -24,8 +24,14 @@ use Getopt::Std;
 our $opt_c = $ENV{'HOME'}."/.config/certs/conf";
 our $opt_s = "check";
 our $opt_r;
+our $opt_v;
 
-getopts('c:s:r:');
+getopts('c:s:r:v');
+
+our $v = 0;
+if (defined($opt_v)) {
+	$v = 1;
+}
 
 my $r = ReadConf->new();
 my $config = $r->readconf($opt_c);
@@ -65,24 +71,51 @@ foreach my $c (@certlist) {
 	}
 	my $adate;
 	my $bdate;
-	my $cn;
+	my $serial = 1;
+	my $certcount = -1;
 	while(<C>) {
 		chomp;
 		my $line = $_;
-		if ($line =~ /Not After\s+:\s+(.*)$/) {
-			$adate = $1;
+		if ($line =~ /^Certificate:/) {
+			$certcount++;
 			next;
 		}
-		if ($line =~ /Not Before\s?:\s+(.*)$/) {
-			$bdate = $1;
+		if ($line =~ /^a[0-9]+: (.*)$/) {
+			push @{ $cinfo->{$c}->{aliases} }, $1;
 			next;
 		}
-		if ($line =~ /Subject:.*CN=(.*)$/) {
-			$cn = $1;
-			last;
+		if ($certcount < 1) {
+			if ($line =~ /Not After\s+:\s+(.*)$/) {
+				$adate = $1;
+				next;
+			}
+			if ($line =~ /Not Before\s?:\s+(.*)$/) {
+				$bdate = $1;
+				next;
+			}
+			if ($line =~ /Subject:.*CN=(.*)$/) {
+				$cinfo->{$c}->{cn} = $1;
+				next;
+			}
+			if ($line =~ /Serial Number/) {
+				$serial = 1;
+				next;
+			}
+			if ($serial == 1) {
+				if ($line =~ /([0-9a-f:]+)$/) {
+					$cinfo->{$c}->{serialno} = $1;
+					$serial = 0;
+					next;
+				}
+				next;
+			}
+			if ($line =~ /Signature Algorithm:\s+(.*)$/) {
+				$cinfo->{$c}->{sigalgo} = $1;
+				next;
+			}
 		}
 	}
-	if (!defined($adate) || !defined($cn)) {
+	if (!defined($adate) || !defined($cinfo->{$c}->{cn})) {
 		next;
 	}
 	my $tmpdate = Date::Manip::Date->new();
@@ -101,7 +134,6 @@ foreach my $c (@certlist) {
 		die sprintf("Parsing '%s' got err '%s'", $bdate, $tmpdate->err());
 	}
 	$cinfo->{$c}->{bdate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
-	$cinfo->{$c}->{cn} = $cn;
 	$cinfo->{$c}->{togo} = time() - $cinfo->{$c}->{sec};
 }
 
@@ -122,4 +154,11 @@ foreach my $c (sort {
 	keys %{$cinfo}) {
 
 	printf $format, $cinfo->{$c}->{addays}, $cinfo->{$c}->{bdate}, $cinfo->{$c}->{adate}, $cinfo->{$c}->{cn}, $c;
+	if ($v < 1) {
+		next;
+	}
+	printf "\tSerialNumber %s\n", $cinfo->{$c}->{serialno};
+	foreach my $alias (sort @{ $cinfo->{$c}->{aliases} }) {
+		printf "\talias %s\n", $alias;
+	}
 }
