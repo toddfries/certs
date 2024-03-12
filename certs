@@ -69,72 +69,79 @@ foreach my $c (@certlist) {
 	if (!open(C,"showcert $c|")) {
 		die "showcert $c failed: $?";
 	}
-	my $adate;
-	my $bdate;
-	my $serial = 1;
-	my $certcount = -1;
+	my $certs = { };
+	my $state = {
+			serial => 0,
+			count => -1,
+			subjalt => 0,
+	};
+
 	while(<C>) {
 		chomp;
 		my $line = $_;
 		if ($line =~ /^Certificate:/) {
-			$certcount++;
+			$state->{count}++;
 			next;
 		}
 		if ($line =~ /^a[0-9]+: (.*)$/) {
 			push @{ $cinfo->{$c}->{aliases} }, $1;
 			next;
 		}
-		if ($certcount < 1) {
+		if ($state->{count} < 1) {
 			if ($line =~ /Not After\s+:\s+(.*)$/) {
-				$adate = $1;
+				$cinfo->{$c}->{certs}->{$state->{count}}->{adate} = $1;
 				next;
 			}
 			if ($line =~ /Not Before\s?:\s+(.*)$/) {
-				$bdate = $1;
+				$cinfo->{$c}->{certs}->{$state->{count}}->{bdate} = $1;
 				next;
 			}
 			if ($line =~ /Subject:.*CN=(.*)$/) {
-				$cinfo->{$c}->{cn} = $1;
+				$cinfo->{$c}->{certs}->{$state->{count}}->{cn} = $1;
 				next;
 			}
 			if ($line =~ /Serial Number/) {
-				$serial = 1;
+				$state->{serial} = 1;
 				next;
 			}
-			if ($serial == 1) {
+			if ($state->{serial} == 1) {
 				if ($line =~ /([0-9a-f:]+)$/) {
-					$cinfo->{$c}->{serialno} = $1;
-					$serial = 0;
+					$cinfo->{$c}->{certs}->{$state->{count}}->{serialno} = $1;
+					$state->{serial} = 0;
 					next;
 				}
 				next;
 			}
 			if ($line =~ /Signature Algorithm:\s+(.*)$/) {
-				$cinfo->{$c}->{sigalgo} = $1;
+				$cinfo->{$c}->{certs}->{$state->{count}}->{sigalgo} = $1;
 				next;
 			}
 		}
 	}
-	if (!defined($adate) || !defined($cinfo->{$c}->{cn})) {
+	if (!defined($cinfo->{$c}->{certs}->{0}->{adate}) ||
+	    !defined($cinfo->{$c}->{certs}->{0}->{cn})) {
 		next;
 	}
+	my $c0 = $cinfo->{$c}->{certs}->{0};
 	my $tmpdate = Date::Manip::Date->new();
-	my $derr = $tmpdate->parse($adate);
+	my $derr = $tmpdate->parse($c0->{adate});
 	if ($derr > 0) {
-		die sprintf("Parsing '%s' got err '%s'", $adate, $tmpdate->err());
+		die sprintf("Parsing '%s' got err '%s'", $c0->{adate}, $tmpdate->err());
 	}
 	my $delta = $now->calc($tmpdate);
 	my $indays = $delta->printf("%.1dhm");
-	$cinfo->{$c}->{adate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
-	$cinfo->{$c}->{addays} = $indays;
-	$cinfo->{$c}->{sec} = $tmpdate->printf("%s");
+	$c0->{adate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
+	$c0->{addays} = $indays;
+	$c0->{sec} = $tmpdate->printf("%s");
 
-	$derr = $tmpdate->parse($bdate);
+	$derr = $tmpdate->parse($c0->{bdate});
 	if ($derr > 0) {
-		die sprintf("Parsing '%s' got err '%s'", $bdate, $tmpdate->err());
+		die sprintf("Parsing '%s' got err '%s'", $c0->{bdate}, $tmpdate->err());
 	}
-	$cinfo->{$c}->{bdate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
-	$cinfo->{$c}->{togo} = time() - $cinfo->{$c}->{sec};
+	$c0->{bdate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
+	$c0->{togo} = time() - $c0->{sec};
+	# XXX needed?
+	$cinfo->{$c}->{certs}->{0} = $c0;
 }
 
 my $header = "%4s %19s %19s %s (%s)\n";
@@ -143,21 +150,24 @@ my $format = "%4d %19s %19s %s (%s)\n";
 printf $header, "Days", "1st Valid", "Last Valid", "Subject", "Host";
 
 foreach my $c (sort {
-		my $seca = $cinfo->{"$a"}->{sec};
-		my $secb = $cinfo->{"$b"}->{sec};
+		my $seca = $cinfo->{"$a"}->{certs}->{0}->{sec};
+		my $secb = $cinfo->{"$b"}->{certs}->{0}->{sec};
 		if ($seca == $secb) {
-			$cinfo->{$a}->{cn} cmp $cinfo->{$b}->{cn}
+			$cinfo->{$a}->{certs}->{0}->{cn}
+				cmp
+			$cinfo->{$b}->{certs}->{0}->{cn}
 		} else {
 			$seca <=> $secb;
 		}
 	}
 	keys %{$cinfo}) {
+	my $cert = $cinfo->{$c}->{certs}->{0};
 
-	printf $format, $cinfo->{$c}->{addays}, $cinfo->{$c}->{bdate}, $cinfo->{$c}->{adate}, $cinfo->{$c}->{cn}, $c;
+	printf $format, $cert->{addays}, $cert->{bdate}, $cert->{adate}, $cert->{cn}, $c;
 	if ($v < 1) {
 		next;
 	}
-	printf "\tSerialNumber %s\n", $cinfo->{$c}->{serialno};
+	printf "\tSerialNumber %s\n", $cert->{serialno};
 	foreach my $alias (sort @{ $cinfo->{$c}->{aliases} }) {
 		printf "\talias %s\n", $alias;
 	}
