@@ -39,27 +39,30 @@ if (!defined($config)) {
 	die "could not open config file %s", $opt_c;
 }
 
-if (!defined($config->{${opt_s}})) {
-	die "section %s not found in config file %s", $opt_s, $opt_c;
-}
 
 my $now = Date::Manip::Date->new('now');
 my @certlist;
 my $count = 0;
-foreach my $c (keys %{$config->{${opt_s}}}) {
-	my $val = $config->{${opt_s}}->{$c};
-	if (defined($opt_r)) {
-		if (! ($c =~ /${opt_r}/)) {
-			next;
+foreach my $section (sort split(/,/,$opt_s)) {
+	if (!defined($config->{ $section })) {
+		printf STDERR "section '%s' not found\n", $section;
+		next;
+	}
+	foreach my $c (keys %{$config->{${section}}}) {
+		my $val = $config->{${section}}->{$c};
+		if (defined($opt_r)) {
+			if (! ($c =~ /${opt_r}/)) {
+				next;
+			}
 		}
+		if ($val > 0) {
+			push @certlist, $c;
+		}
+		# XXX temp limit while debugging
+		#if ($count++>3) {
+		#	last;
+		#}
 	}
-	if ($val > 0) {
-		push @certlist, $c;
-	}
-	# XXX temp limit while debugging
-	#if ($count++>3) {
-	#	last;
-	#}
 }
 
 my $cinfo = { };
@@ -111,6 +114,21 @@ foreach my $c (@certlist) {
 					next;
 				}
 				next;
+			}
+			if ($line =~ /X509v3 Subject Alternative Name:/) {
+				$state->{subjalt} = 1;
+				next;
+			}
+			if ($state->{subjalt} == 1) {
+				if ($line =~ /(DNS:.*)$/) {
+					$state->{subjalt} = 0;
+					foreach my $alias (sort split(/,\s+/,$line)) {
+						$alias =~ s/DNS://;
+						push @{ $cinfo->{$c}->{certs}->{$state->{count}}->{aliases} }, $alias;
+					}
+					next;
+				}
+				die "state->{subjalt} = 1 and no DNS: in line: ${line}";
 			}
 			if ($line =~ /Signature Algorithm:\s+(.*)$/) {
 				$cinfo->{$c}->{certs}->{$state->{count}}->{sigalgo} = $1;
@@ -168,7 +186,7 @@ foreach my $c (sort {
 		next;
 	}
 	printf "\tSerialNumber %s\n", $cert->{serialno};
-	foreach my $alias (sort @{ $cinfo->{$c}->{aliases} }) {
+	foreach my $alias (sort @{ $cert->{aliases} }) {
 		printf "\talias %s\n", $alias;
 	}
 }
