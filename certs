@@ -36,7 +36,7 @@ if (defined($opt_v)) {
 my $r = ReadConf->new();
 my $config = $r->readconf($opt_c);
 if (!defined($config)) {
-	die "could not open config file %s", $opt_c;
+	die sprintf("could not open config file %s", $opt_c);
 }
 
 
