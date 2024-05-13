@@ -170,6 +170,8 @@ printf $header, "Days", "1st Valid", "Last Valid", "Subject", "Host";
 foreach my $c (sort {
 		my $seca = $cinfo->{"$a"}->{certs}->{0}->{sec};
 		my $secb = $cinfo->{"$b"}->{certs}->{0}->{sec};
+		$seca = 0 if (!defined($seca));
+		$secb = 0 if (!defined($secb));
 		if ($seca == $secb) {
 			$cinfo->{$a}->{certs}->{0}->{cn}
 				cmp
@@ -180,6 +182,17 @@ foreach my $c (sort {
 	}
 	keys %{$cinfo}) {
 	my $cert = $cinfo->{$c}->{certs}->{0};
+
+	my $nodef = 0;
+	foreach my $cv (('addays', 'bdate', 'adate', 'cn')) {
+		if (!defined($cert->{$cv})) {
+			$nodef++;
+		}
+	}
+	if ($nodef > 0) {
+		printf "Cert %s had %d issues\n", $c, $nodef;
+		next;
+	}
 
 	printf $format, $cert->{addays}, $cert->{bdate}, $cert->{adate}, $cert->{cn}, $c;
 	if ($v < 1) {
