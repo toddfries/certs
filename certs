@@ -173,9 +173,11 @@ foreach my $c (sort {
 		$seca = 0 if (!defined($seca));
 		$secb = 0 if (!defined($secb));
 		if ($seca == $secb) {
-			$cinfo->{$a}->{certs}->{0}->{cn}
-				cmp
-			$cinfo->{$b}->{certs}->{0}->{cn}
+			my $astr = $cinfo->{$a}->{certs}->{0}->{cn};
+			my $bstr = $cinfo->{$b}->{certs}->{0}->{cn};
+			$astr = "" if (!defined($astr));
+			$bstr = "" if (!defined($bstr));
+			$astr cmp $bstr;
 		} else {
 			$seca <=> $secb;
 		}
