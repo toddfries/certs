@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 
-# Copyright (c) 2024 Todd T. Fries <todd@fries.net>
+# Copyright (c) 2024,2026 Todd T. Fries <todd@fries.net>
 #
 # Permission to use, copy, modify, and distribute this software for any
 # purpose with or without fee is hereby granted, provided that the above
@@ -14,194 +14,689 @@
 # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+# certs - TLS expiry for a config section, or for host:port arguments.
+#
+#   certs [-v] [-c conf] [-s sections] [-r regex]
+#   certs [-v] host:port [host:port ...]
+#   certs [-v] host port [host port ...]
+#
+# Host arguments do not open the conf. The port is explicit.
+# Exit 0 when every host returns a certificate, 1 when any fails, 2 on bad usage.
+# Archive: $TLS_PL_ROOT or ~/var/tls-pl. Budgets: TLS_PL_INFLIGHT, TLS_PL_BUDGET, TLS_PL_LOOKUP.
+
 use strict;
 use warnings;
 
-use ReadConf;
-use Date::Manip;
+use Digest::SHA qw(sha1);
+use Errno qw(EINPROGRESS EWOULDBLOCK EINTR);
+use File::Path qw(make_path);
 use Getopt::Std;
+use IO::Socket::IP;
+use IO::Socket::SSL qw(SSL_VERIFY_NONE);
+use Net::SSLeay;
+use POSIX qw(floor);
+use Socket qw(getaddrinfo SOCK_STREAM);
+use Time::HiRes qw(time alarm);
+use Time::Local qw(timegm_modern);
 
-our $opt_c = $ENV{'HOME'}."/.config/certs/conf";
-our $opt_s = "check";
-our $opt_r;
-our $opt_v;
-
-getopts('c:s:r:v');
-
-our $v = 0;
-if (defined($opt_v)) {
-	$v = 1;
+sub usage {
+	warn "usage: certs [-v] [-c conf] [-s sections] [-r regex]\n";
+	warn "       certs [-v] host:port [host:port ...]\n";
+	warn "       certs [-v] host port [host port ...]\n";
+	return;
 }
 
-my $r = ReadConf->new();
-my $config = $r->readconf($opt_c);
-if (!defined($config)) {
-	die sprintf("could not open config file %s", $opt_c);
+sub iso_epoch {
+	my ($iso) = @_;
+	return undef
+		unless defined $iso
+		&& $iso =~ /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z\z/;
+	return timegm_modern($6, $5, $4, $3, $2 - 1, $1);
 }
 
-
-my $now = Date::Manip::Date->new('now');
-my @certlist;
-my $count = 0;
-foreach my $section (sort split(/,/,$opt_s)) {
-	if (!defined($config->{ $section })) {
-		printf STDERR "section '%s' not found\n", $section;
-		next;
-	}
-	foreach my $c (keys %{$config->{${section}}}) {
-		my $val = $config->{${section}}->{$c};
-		if (defined($opt_r)) {
-			if (! ($c =~ /${opt_r}/)) {
-				next;
-			}
-		}
-		if ($val > 0) {
-			push @certlist, $c;
-		}
-		# XXX temp limit while debugging
-		#if ($count++>3) {
-		#	last;
-		#}
-	}
+sub days_left {
+	my ($iso) = @_;
+	my $epoch = iso_epoch($iso);
+	return '' unless defined $epoch;
+	return sprintf('%d', floor(($epoch - time()) / 86400));
 }
 
-my $cinfo = { };
-foreach my $c (@certlist) {
-	#printf "open cert '%s'\n", $c;
-	#printf STDERR "open cert '%s'\n", $c;
-	if (!open(C,"showcert $c|")) {
-		die "showcert $c failed: $?";
+sub show_date {
+	my ($iso) = @_;
+	return '' unless defined $iso && $iso =~ /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})Z\z/;
+	return "$1 $2";
+}
+
+# LibreSSL isotime is fixed width: 2026-11-20T00:26:25Z.
+sub asn1_iso {
+	my ($cert, $which) = @_;
+	my $t = $which eq 'before'
+		? Net::SSLeay::X509_get_notBefore($cert)
+		: Net::SSLeay::X509_get_notAfter($cert);
+	return '' unless $t;
+	return Net::SSLeay::P_ASN1_TIME_get_isotime($t) // '';
+}
+
+sub tls_version_label {
+	my ($v) = @_;
+	return '' unless defined $v && $v ne '';
+	return 'TLSv1.0' if $v eq 'TLSv1';
+	$v =~ s/^TLSv(\d+)_(\d+)\z/TLSv$1.$2/;
+	return $v;
+}
+
+sub key_fact {
+	my ($cert) = @_;
+	my $pk = Net::SSLeay::X509_get_pubkey($cert) or return ('', '');
+	my $bits = Net::SSLeay::EVP_PKEY_bits($pk) // '';
+	my $id = Net::SSLeay::EVP_PKEY_id($pk) // 0;
+	my $sn = $id ? (Net::SSLeay::OBJ_nid2sn($id) // '') : '';
+	Net::SSLeay::EVP_PKEY_free($pk);
+	return ($bits, $sn);
+}
+
+sub name_oneline {
+	my ($cert, $which) = @_;
+	my $name = $which eq 'issuer'
+		? Net::SSLeay::X509_get_issuer_name($cert)
+		: Net::SSLeay::X509_get_subject_name($cert);
+	return '' unless $name;
+	return Net::SSLeay::X509_NAME_oneline($name) // '';
+}
+
+sub cn_of {
+	my ($cert) = @_;
+	my $name = Net::SSLeay::X509_get_subject_name($cert) or return '';
+	my $cn = Net::SSLeay::X509_NAME_get_text_by_NID($name, Net::SSLeay::NID_commonName());
+	return '' if !defined $cn || $cn eq '' || $cn eq '-1';
+	return $cn;
+}
+
+sub serial_hex {
+	my ($cert) = @_;
+	my $i = Net::SSLeay::X509_get_serialNumber($cert) or return '';
+	my $hex = Net::SSLeay::P_ASN1_INTEGER_get_hex($i) // '';
+	$hex =~ s/^0+(?=[0-9a-fA-F])//;
+	return lc $hex;
+}
+
+sub dns_names {
+	my ($cert) = @_;
+	my @alt = Net::SSLeay::X509_get_subjectAltNames($cert);
+	my (%seen, @dns);
+	while (@alt >= 2) {
+		my $type = shift @alt;
+		my $val = shift @alt;
+		next unless defined $type && $type == 2 && defined $val && $val ne '';
+		next if $seen{$val}++;
+		push @dns, $val;
 	}
-	my $certs = { };
-	my $state = {
-			serial => 0,
-			count => -1,
-			subjalt => 0,
+	return @dns;
+}
+
+# getaddrinfo blocks. One name per turn, under an alarm, then PeerAddrInfo
+# so IO::Socket::IP->new does not look the name up again.
+sub lookup {
+	my ($host, $port, $seconds) = @_;
+	my ($err, @info);
+	eval {
+		local $SIG{ALRM} = sub { die "lookup timeout\n" };
+		alarm($seconds);
+		($err, @info) = getaddrinfo($host, "$port", { socktype => SOCK_STREAM });
+		alarm(0);
+		1;
 	};
-
-	while(<C>) {
-		chomp;
-		my $line = $_;
-		if ($line =~ /^Certificate:/) {
-			$state->{count}++;
-			next;
-		}
-		if ($line =~ /^a[0-9]+: (.*)$/) {
-			push @{ $cinfo->{$c}->{aliases} }, $1;
-			next;
-		}
-		if ($state->{count} < 1) {
-			if ($line =~ /Not After\s+:\s+(.*)$/) {
-				$cinfo->{$c}->{certs}->{$state->{count}}->{adate} = $1;
-				next;
-			}
-			if ($line =~ /Not Before\s?:\s+(.*)$/) {
-				$cinfo->{$c}->{certs}->{$state->{count}}->{bdate} = $1;
-				next;
-			}
-			if ($line =~ /Subject:.*CN=(.*)$/) {
-				$cinfo->{$c}->{certs}->{$state->{count}}->{cn} = $1;
-				next;
-			}
-			if ($line =~ /Serial Number/) {
-				$state->{serial} = 1;
-				next;
-			}
-			if ($state->{serial} == 1) {
-				if ($line =~ /([0-9a-f:]+)$/) {
-					$cinfo->{$c}->{certs}->{$state->{count}}->{serialno} = $1;
-					$state->{serial} = 0;
-					next;
-				}
-				next;
-			}
-			if ($line =~ /X509v3 Subject Alternative Name:/) {
-				$state->{subjalt} = 1;
-				next;
-			}
-			if ($state->{subjalt} == 1) {
-				if ($line =~ /(DNS:.*)$/) {
-					$state->{subjalt} = 0;
-					foreach my $alias (sort split(/,\s+/,$line)) {
-						$alias =~ s/DNS://;
-						push @{ $cinfo->{$c}->{certs}->{$state->{count}}->{aliases} }, $alias;
-					}
-					next;
-				}
-				die "state->{subjalt} = 1 and no DNS: in line: ${line}";
-			}
-			if ($line =~ /Signature Algorithm:\s+(.*)$/) {
-				$cinfo->{$c}->{certs}->{$state->{count}}->{sigalgo} = $1;
-				next;
-			}
-		}
-	}
-	if (!defined($cinfo->{$c}->{certs}->{0}->{adate}) ||
-	    !defined($cinfo->{$c}->{certs}->{0}->{cn})) {
-		next;
-	}
-	my $c0 = $cinfo->{$c}->{certs}->{0};
-	my $tmpdate = Date::Manip::Date->new();
-	my $derr = $tmpdate->parse($c0->{adate});
-	if ($derr > 0) {
-		die sprintf("Parsing '%s' got err '%s'", $c0->{adate}, $tmpdate->err());
-	}
-	my $delta = $now->calc($tmpdate);
-	my $indays = $delta->printf("%.1dhm");
-	$c0->{adate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
-	$c0->{addays} = $indays;
-	$c0->{sec} = $tmpdate->printf("%s");
-
-	$derr = $tmpdate->parse($c0->{bdate});
-	if ($derr > 0) {
-		die sprintf("Parsing '%s' got err '%s'", $c0->{bdate}, $tmpdate->err());
-	}
-	$c0->{bdate} = $tmpdate->printf("%m/%d/%Y %H:%M:%S");
-	$c0->{togo} = time() - $c0->{sec};
-	# XXX needed?
-	$cinfo->{$c}->{certs}->{0} = $c0;
+	my $boom = $@;
+	alarm(0);
+	die $boom if $boom;
+	die "lookup: $err\n" if $err;
+	die "lookup: no address\n" unless @info;
+	return \@info;
 }
 
-my $header = "%4s %19s %19s %s (%s)\n";
-my $format = "%4d %19s %19s %s (%s)\n";
-
-printf $header, "Days", "1st Valid", "Last Valid", "Subject", "Host";
-
-foreach my $c (sort {
-		my $seca = $cinfo->{"$a"}->{certs}->{0}->{sec};
-		my $secb = $cinfo->{"$b"}->{certs}->{0}->{sec};
-		$seca = 0 if (!defined($seca));
-		$secb = 0 if (!defined($secb));
-		if ($seca == $secb) {
-			my $astr = $cinfo->{$a}->{certs}->{0}->{cn};
-			my $bstr = $cinfo->{$b}->{certs}->{0}->{cn};
-			$astr = "" if (!defined($astr));
-			$bstr = "" if (!defined($bstr));
-			$astr cmp $bstr;
-		} else {
-			$seca <=> $secb;
-		}
+sub fail_job {
+	my ($job, $err) = @_;
+	$err = '' unless defined $err;
+	$err =~ s/\s+\z//;
+	$err =~ s/[\r\n]+/ /g;
+	$job->{state} = 'fail';
+	$job->{error} = $err eq '' ? 'failed' : $err;
+	if ($job->{fh}) {
+		eval { $job->{fh}->close };
+		delete $job->{fh};
 	}
-	keys %{$cinfo}) {
-	my $cert = $cinfo->{$c}->{certs}->{0};
-
-	my $nodef = 0;
-	foreach my $cv (('addays', 'bdate', 'adate', 'cn')) {
-		if (!defined($cert->{$cv})) {
-			$nodef++;
-		}
-	}
-	if ($nodef > 0) {
-		printf "Cert %s had %d issues\n", $c, $nodef;
-		next;
-	}
-
-	printf $format, $cert->{addays}, $cert->{bdate}, $cert->{adate}, $cert->{cn}, $c;
-	if ($v < 1) {
-		next;
-	}
-	printf "\tSerialNumber %s\n", $cert->{serialno};
-	foreach my $alias (sort @{ $cert->{aliases} }) {
-		printf "\talias %s\n", $alias;
-	}
+	return;
 }
+
+# No-arg connect is IO::Socket::IP's completion check. Writable includes
+# refusal. EINPROGRESS means try again after the next select. A true
+# return starts TLS on this same fd.
+sub step_connect {
+	my ($job) = @_;
+	my $sock = $job->{fh} or return fail_job($job, 'tcp: no socket');
+	my $ok = $sock->connect();
+	if ($ok) {
+		$sock->blocking(0);
+		return tls_start($job);
+	}
+	if ($! == EINPROGRESS || $! == EWOULDBLOCK || $! == EINTR) {
+		$job->{state} = 'connect';
+		$job->{want} = 'write';
+		return;
+	}
+	fail_job($job, 'tcp connect: ' . ($! || 'failed'));
+}
+
+sub tls_start {
+	my ($job) = @_;
+	my $ssl = IO::Socket::SSL->start_SSL(
+		$job->{fh},
+		SSL_startHandshake => 0,
+		SSL_verify_mode    => SSL_VERIFY_NONE,
+		SSL_hostname       => $job->{host},
+	);
+	unless ($ssl) {
+		return fail_job($job, 'ssl: ' . (IO::Socket::SSL::errstr() // 'start failed'));
+	}
+	$ssl->blocking(0);
+	$job->{fh} = $ssl;
+	$job->{state} = 'tls';
+	return tls_step($job);
+}
+
+sub tls_step {
+	my ($job) = @_;
+	my $ssl = $job->{fh} or return fail_job($job, 'ssl: no socket');
+	my $ok = eval { $ssl->connect_SSL() };
+	if ($ok) {
+		return take_cert($job);
+	}
+	my $read = eval { $ssl->want_read } ? 1 : 0;
+	my $write = eval { $ssl->want_write } ? 1 : 0;
+	if ($read || $write) {
+		$job->{want} = $read && $write ? 'both' : ($write ? 'write' : 'read');
+		return;
+	}
+	fail_job($job, 'ssl: ' . ($ssl->errstr // $! // $@ // 'handshake failed'));
+}
+
+# Chain X509 objects belong to the SSL session. Copy PEM and dates first.
+sub take_cert {
+	my ($job) = @_;
+	my $ssl = $job->{fh};
+	my @chain = eval { $ssl->peer_certificates };
+	if ($@ || !@chain || !$chain[0]) {
+		return fail_job($job, $@ || 'no peer certificate');
+	}
+	$job->{record} = cert_record($ssl, \@chain);
+	$job->{pem} = cert_body(\@chain);
+	eval { $ssl->close };
+	delete $job->{fh};
+	$job->{state} = 'done';
+	$job->{error} = '';
+	return;
+}
+
+sub cert_record {
+	my ($ssl, $chain) = @_;
+	my $leaf = $chain->[0];
+	my $fp = eval { $ssl->get_fingerprint('SHA256', $leaf) } // '';
+	my $earliest = '';
+	my $earliest_at = '';
+	for my $i (0 .. $#$chain) {
+		my $after = asn1_iso($chain->[$i], 'after');
+		if ($after ne '' && ($earliest eq '' || $after lt $earliest)) {
+			$earliest = $after;
+			$earliest_at = $i;
+		}
+	}
+	my ($bits, $sn) = key_fact($leaf);
+	return {
+		not_before         => asn1_iso($leaf, 'before'),
+		not_after          => asn1_iso($leaf, 'after'),
+		earliest_not_after => $earliest,
+		earliest_at        => $earliest_at,
+		sha256             => $fp,
+		bits               => $bits,
+		key                => $sn,
+		version            => tls_version_label(eval { $ssl->get_sslversion } // ''),
+		cipher             => eval { $ssl->get_cipher } // '',
+		subject            => name_oneline($leaf, 'subject'),
+		issuer             => name_oneline($leaf, 'issuer'),
+		chain              => scalar @$chain,
+		cn                 => cn_of($leaf),
+		serial             => serial_hex($leaf),
+		dns                => [dns_names($leaf)],
+	};
+}
+
+sub cert_body {
+	my ($chain) = @_;
+	my @out = ("---\n", "Certificate chain\n");
+	for my $i (0 .. $#$chain) {
+		my $cert = $chain->[$i] or next;
+		my $subj = name_oneline($cert, 'subject');
+		my $iss = name_oneline($cert, 'issuer');
+		my $pem = Net::SSLeay::PEM_get_string_X509($cert) // '';
+		$pem .= "\n" if $pem ne '' && $pem !~ /\n\z/;
+		push @out, sprintf("%2d s:%s\n", $i, $subj);
+		push @out, "   i:$iss\n";
+		push @out, $pem if $pem ne '';
+	}
+	my $leaf = $chain->[0];
+	push @out, "---\n", "Server certificate\n",
+		'subject=' . name_oneline($leaf, 'subject') . "\n",
+		'issuer=' . name_oneline($leaf, 'issuer') . "\n";
+	return join '', @out;
+}
+
+sub cell {
+	my ($v) = @_;
+	$v = '' unless defined $v;
+	$v =~ s/[\t\r\n]+/ /g;
+	return $v;
+}
+
+sub save_chain {
+	my ($root, $job) = @_;
+	return unless $root && $job->{state} eq 'done';
+	return unless defined $job->{pem} && $job->{pem} ne '';
+	my $label = $job->{host} . '_' . $job->{port};
+	$label =~ s/[^A-Za-z0-9._-]/_/g;
+	$label = 'host' if $label eq '';
+	my $year = (localtime)[5] + 1900;
+	my $hash = unpack('H*', sha1($job->{pem}));
+	my $dir = "$root/certs/$year";
+	my $path = "$dir/$hash-$label";
+	$job->{pem_path} = $path;
+	return $path if -e $path;
+	make_path($dir, { mode => 0700 });
+	chmod 0700, "$root/certs", $dir;
+	my $tmp = "$path.tmp.$$";
+	my $old = umask 077;
+	my $ok = open my $fh, '>', $tmp;
+	if (!$ok) {
+		umask $old;
+		$job->{error} = "save: $!";
+		return;
+	}
+	binmode $fh;
+	print $fh $job->{pem};
+	my $closed = close $fh;
+	umask $old;
+	if (!$closed) {
+		unlink $tmp;
+		$job->{error} = "save: $!";
+		return;
+	}
+	if (!rename($tmp, $path)) {
+		unlink $tmp unless -e $path;
+		$job->{error} = "save: $!" unless -e $path;
+		return;
+	}
+	chmod 0600, $path;
+	return $path;
+}
+
+sub write_index {
+	my ($root, @jobs) = @_;
+	return unless $root;
+	make_path($root, { mode => 0700 });
+	chmod 0700, $root;
+	my @rows = map { index_row($_) } @jobs;
+	@rows = sort by_expiry @rows;
+	my $path = "$root/expiry.tsv";
+	my $tmp = "$path.tmp.$$";
+	my $old = umask 077;
+	my $ok = open my $fh, '>', $tmp;
+	if (!$ok) {
+		umask $old;
+		return;
+	}
+	print $fh "# host port status days not_before not_after earliest_not_after earliest_at sha256 bits key version cipher chain subject issuer pem error seen\n";
+	for my $row (@rows) {
+		print $fh join("\t", map { cell($row->{$_}) } qw(
+			host port status days not_before not_after
+			earliest_not_after earliest_at sha256 bits key
+			version cipher chain subject issuer pem error seen
+		)), "\n";
+	}
+	my $closed = close $fh;
+	umask $old;
+	if (!$closed || !rename($tmp, $path)) {
+		unlink $tmp;
+		return;
+	}
+	chmod 0600, $path;
+	return $path;
+}
+
+sub index_row {
+	my ($job) = @_;
+	my $rec = $job->{record} // {};
+	my $ok = ($job->{state} // '') eq 'done';
+	my $days = $ok ? days_left($rec->{earliest_not_after}) : '';
+	return {
+		host               => $job->{host},
+		port               => $job->{port},
+		status             => $ok ? 'ok' : 'fail',
+		days               => $days,
+		not_before         => $ok ? $rec->{not_before} : '',
+		not_after          => $ok ? $rec->{not_after} : '',
+		earliest_not_after => $ok ? $rec->{earliest_not_after} : '',
+		earliest_at        => $ok ? $rec->{earliest_at} : '',
+		sha256             => $ok ? $rec->{sha256} : '',
+		bits               => $ok ? $rec->{bits} : '',
+		key                => $ok ? $rec->{key} : '',
+		version            => $ok ? $rec->{version} : '',
+		cipher             => $ok ? $rec->{cipher} : '',
+		chain              => $ok ? $rec->{chain} : '',
+		subject            => $ok ? $rec->{subject} : '',
+		issuer             => $ok ? $rec->{issuer} : '',
+		pem                => $job->{pem_path} // '',
+		error              => $ok ? '' : ($job->{error} // ''),
+		seen               => sprintf('%d', time()),
+		_days              => ($days eq '' ? undef : $days + 0),
+	};
+}
+
+sub by_expiry {
+	my $ad = $a->{_days};
+	my $bd = $b->{_days};
+	return 1 if !defined $ad && defined $bd;
+	return -1 if defined $ad && !defined $bd;
+	return ($a->{host} cmp $b->{host} || $a->{port} <=> $b->{port})
+		if !defined $ad;
+	return $ad <=> $bd || $a->{host} cmp $b->{host} || $a->{port} <=> $b->{port};
+}
+
+sub start_job {
+	my ($target, $budget, $lookup_budget) = @_;
+	my $job = {
+		host     => $target->{host},
+		port     => $target->{port} + 0,
+		deadline => time() + $budget,
+		state    => 'connect',
+		want     => 'write',
+		error    => '',
+	};
+	my $left = $job->{deadline} - time();
+	if ($left <= 0) {
+		fail_job($job, 'timeout');
+		return $job;
+	}
+	my $slice = $left < $lookup_budget ? $left : $lookup_budget;
+	my $info = eval { lookup($job->{host}, $job->{port}, $slice) };
+	if ($@ || !$info) {
+		my $err = $@ || 'lookup failed';
+		fail_job($job, $err);
+		return $job;
+	}
+	my $sock = IO::Socket::IP->new(
+		PeerAddrInfo => $info,
+		Blocking     => 0,
+	);
+	unless ($sock) {
+		fail_job($job, 'tcp: ' . ($@ || $! || 'no socket'));
+		return $job;
+	}
+	$job->{fh} = $sock;
+	step_connect($job);
+	return $job;
+}
+
+sub step {
+	my ($job) = @_;
+	return tls_step($job) if ($job->{state} // '') eq 'tls';
+	return step_connect($job);
+}
+
+sub arm {
+	my ($job, $rin, $win, $ein) = @_;
+	my $fd = fileno($job->{fh});
+	return unless defined $fd && $fd >= 0;
+	my $want = $job->{want} // 'read';
+	vec($$rin, $fd, 1) = 1 if $want eq 'read' || $want eq 'both';
+	if ($want eq 'write' || $want eq 'both') {
+		vec($$win, $fd, 1) = 1;
+		vec($$ein, $fd, 1) = 1;
+	}
+	return $fd;
+}
+
+sub ready {
+	my ($job, $n, $rin, $win, $ein) = @_;
+	return 0 unless defined $n && $n > 0 && $job->{fh};
+	my $fd = fileno($job->{fh});
+	return 0 unless defined $fd && $fd >= 0;
+	my $want = $job->{want} // '';
+	return 1 if ($want eq 'read' || $want eq 'both') && vec($rin, $fd, 1);
+	return 1 if ($want eq 'write' || $want eq 'both')
+		&& (vec($win, $fd, 1) || vec($ein, $fd, 1));
+	return 0;
+}
+
+# One select over every in-flight host. At most one name lookup runs
+# between waits, so a slow resolver cannot queue behind itself.
+sub drive {
+	my ($targets, %opt) = @_;
+	my $limit = $opt{inflight} // 32;
+	$limit = 1 if $limit < 1;
+	my $budget = $opt{budget} // 12;
+	my $lookup_budget = $opt{lookup} // 3;
+	my $root = $opt{root};
+	my @queue = @$targets;
+	my @live;
+	my @done;
+	my $note = sub {
+		my ($job) = @_;
+		save_chain($root, $job) if $root;
+		push @done, $job;
+		write_index($root, @done) if $root;
+	};
+	while (@queue || @live) {
+		if (@queue && @live < $limit) {
+			my $job = start_job(shift @queue, $budget, $lookup_budget);
+			if ($job->{state} eq 'done' || $job->{state} eq 'fail') {
+				$note->($job);
+			} else {
+				push @live, $job;
+			}
+		}
+		if (!@live) {
+			next if @queue;
+			last;
+		}
+
+		my $now = time();
+		my $wait = @queue ? 0.05 : $budget;
+		for my $job (@live) {
+			my $left = $job->{deadline} - $now;
+			$left = 0 if $left < 0;
+			$wait = $left if $left < $wait;
+		}
+		my ($rin, $win, $ein) = ('', '', '');
+		arm($_, \$rin, \$win, \$ein) for @live;
+		my $n = CORE::select($rin, $win, $ein, $wait);
+		$n = 0 if !defined $n && $! == EINTR;
+
+		my @keep;
+		for my $job (@live) {
+			if (ready($job, $n, $rin, $win, $ein)) {
+				step($job);
+				if ($job->{state} eq 'done' || $job->{state} eq 'fail') {
+					$note->($job);
+					next;
+				}
+			}
+			if (time() >= $job->{deadline}) {
+				fail_job($job, 'timeout');
+				$note->($job);
+				next;
+			}
+			push @keep, $job;
+		}
+		@live = @keep;
+	}
+	return @done;
+}
+
+sub target_from_token {
+	my ($token) = @_;
+	my ($host, $port);
+	if ($token =~ /^\[([^\]]+)\]:(\d+)\z/) {
+		($host, $port) = ($1, $2);
+	} elsif ($token =~ /^(.*):(\d+)\z/ && $1 ne '') {
+		($host, $port) = ($1, $2);
+	} else {
+		return;
+	}
+	return if $port < 1 || $port > 65535;
+	return { host => $host, port => $port + 0 };
+}
+
+sub parse_args {
+	my @args = @_;
+	my @out;
+	while (@args) {
+		my $a = shift @args;
+		my $t = target_from_token($a);
+		if ($t) {
+			push @out, $t;
+			next;
+		}
+		if (@args && $args[0] =~ /^\d+\z/) {
+			my $port = shift @args;
+			if ($port < 1 || $port > 65535 || $a eq '') {
+				warn "port: $port\n";
+				return;
+			}
+			push @out, { host => $a, port => $port + 0 };
+			next;
+		}
+		warn "host: $a\n";
+		return;
+	}
+	return @out;
+}
+
+sub targets_from_config {
+	my ($path, $sections, $regex) = @_;
+	require ReadConf;
+	my $r = ReadConf->new();
+	my $config = $r->readconf($path);
+	if (!defined($config)) {
+		die sprintf("could not open config file %s", $path);
+	}
+	my @targets;
+	my %seen;
+	foreach my $section (sort split /,/, $sections) {
+		if (!defined $config->{$section}) {
+			printf STDERR "section '%s' not found\n", $section;
+			next;
+		}
+		foreach my $c (sort keys %{$config->{$section}}) {
+			my $val = $config->{$section}->{$c};
+			if (defined $regex && $c !~ /$regex/) {
+				next;
+			}
+			next unless defined $val && $val > 0;
+			my $t = target_from_token($c);
+			if (!$t) {
+				warn "host: $c\n";
+				next;
+			}
+			my $id = $t->{host} . "\0" . $t->{port};
+			next if $seen{$id}++;
+			push @targets, $t;
+		}
+	}
+	return @targets;
+}
+
+sub budget_opts {
+	my %opt;
+	my $budget = $ENV{TLS_PL_BUDGET};
+	my $inflight = $ENV{TLS_PL_INFLIGHT};
+	my $lookup = $ENV{TLS_PL_LOOKUP};
+	$opt{budget} = $budget + 0
+		if defined $budget && $budget =~ /^\d+(?:\.\d+)?\z/;
+	$opt{inflight} = $inflight + 0
+		if defined $inflight && $inflight =~ /^\d+\z/;
+	$opt{lookup} = $lookup + 0
+		if defined $lookup && $lookup =~ /^\d+(?:\.\d+)?\z/;
+	return %opt;
+}
+
+sub report {
+	my ($verbose, @jobs) = @_;
+	my @ok = grep { ($_->{state} // '') eq 'done' } @jobs;
+	my @bad = grep { ($_->{state} // '') ne 'done' } @jobs;
+	@ok = sort {
+		my $ad = days_left($a->{record}{earliest_not_after});
+		my $bd = days_left($b->{record}{earliest_not_after});
+		$ad = 10**9 if $ad eq '';
+		$bd = 10**9 if $bd eq '';
+		$ad <=> $bd || $a->{host} cmp $b->{host} || $a->{port} <=> $b->{port};
+	} @ok;
+	@bad = sort {
+		$a->{host} cmp $b->{host} || $a->{port} <=> $b->{port};
+	} @bad;
+
+	my $header = "%4s %19s %19s %s (%s)\n";
+	my $format = "%4d %19s %19s %s (%s)\n";
+	printf $header, "Days", "1st Valid", "Last Valid", "Subject", "Host";
+	for my $job (@ok) {
+		my $rec = $job->{record} // {};
+		my $days = days_left($rec->{earliest_not_after});
+		$days = 0 if $days eq '';
+		my $cn = $rec->{cn};
+		$cn = $job->{host} if !defined $cn || $cn eq '';
+		printf $format, $days + 0,
+			show_date($rec->{not_before}),
+			show_date($rec->{not_after}),
+			$cn,
+			$job->{host} . ':' . $job->{port};
+		next unless $verbose;
+		printf "\tSerialNumber %s\n", $rec->{serial} // '';
+		foreach my $alias (sort @{ $rec->{dns} // [] }) {
+			printf "\talias %s\n", $alias;
+		}
+	}
+	for my $job (@bad) {
+		printf "fail %s:%d %s\n", $job->{host}, $job->{port}, $job->{error} // 'failed';
+	}
+	return;
+}
+
+our ($opt_c, $opt_s, $opt_r, $opt_v);
+getopts('c:s:r:v') or do { usage(); exit 2; };
+
+my @targets;
+if (@ARGV) {
+	if (defined $opt_c || defined $opt_s || defined $opt_r) {
+		warn "host arguments skip the config\n";
+	}
+	@targets = parse_args(@ARGV);
+	if (!@targets) {
+		usage();
+		exit 2;
+	}
+} else {
+	$opt_c = ($ENV{HOME} // '') . "/.config/certs/conf" unless defined $opt_c;
+	$opt_s = "check" unless defined $opt_s;
+	@targets = targets_from_config($opt_c, $opt_s, $opt_r);
+}
+
+my $home = $ENV{HOME} // '/tmp';
+my $root = $ENV{TLS_PL_ROOT} // "$home/var/tls-pl";
+my @jobs;
+if (@targets) {
+	@jobs = drive(
+		\@targets,
+		root => $root,
+		budget_opts(),
+	);
+}
+report(defined $opt_v, @jobs);
+exit((grep { ($_->{state} // '') ne 'done' } @jobs) ? 1 : 0);

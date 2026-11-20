@@ -1,0 +1,27 @@
+# AI-CRIBNOTES
+
+Project facts for the certs work only. Sourced 20261119 from this session's reads. Other programs in this tree are out of scope.
+
+## Handbook
+
+agent-core index 2026-10-29 ingested 2026-11-19. Local clone is `/home/todd/git/sw/agent-core`. `si/AGENTS.md` has no local rules. Session state is `.agent/session-state.md`. Deferrals are `.agent/future-todo.md` because the repo root holds many unrelated programs.
+
+## certs
+
+`certs` is the program. It reads `~/.config/certs/conf` through `ReadConf` and `Config::Tiny` when given no host arguments. `-s` defaults to `check`. `-r` is a key regex. A key is used when its value is greater than 0. Keys look like `host:port`.
+
+`certs host:port` (or `host port`) does not open the conf. Several arguments share that path and one `select`. The port is explicit.
+
+Collection is the program in `~/tls-pl-bits.md`: nonblocking connect, `SSL_VERIFY_NONE`, one alarmed `getaddrinfo` between waits, 32 in flight, 12s host budget, 3s lookup budget. Env: `TLS_PL_INFLIGHT`, `TLS_PL_BUDGET`, `TLS_PL_LOOKUP`, `TLS_PL_ROOT`.
+
+Archive root is `$TLS_PL_ROOT` or `~/var/tls-pl`. `expiry.tsv` is rewritten from the hosts this run finished. PEM files are `$root/certs/YYYY/<sha1>-<label>`, mode 0600, left in place when the path exists. This tree is separate from `~/var/cache/certs` and from `~/.local/imapidle`.
+
+The table columns stay Days, 1st Valid, Last Valid, Subject, Host. Days is whole UTC days until the earliest `notAfter` in the chain. The two dates are the leaf, printed `YYYY-MM-DD HH:MM:SS` UTC. Subject is the leaf CN, or the host when the CN is empty. A failed host prints `fail host:port error`. `-v` prints the leaf serial (hex) and DNS subjectAltNames. Exit 0 when every host yielded a certificate, 1 when any failed, 2 on bad usage.
+
+Enabled ports in the live conf are implicit TLS, plus `rt-tracker.medadeptcloud.com:80`. No STARTTLS ports.
+
+## showcert
+
+`~/bin/showcert` is not in this repo. It shells to `openssl s_client` and caches PEM under `~/var/cache/certs`. `certs` no longer calls it. Replacing it with a wrapper around `certs` is deferred until `certs` can do `-s`, `-q`, `-n`, `-f`, `-o`, and the cache diff.
+
+Push target for this repo, when a push is asked for: `origin` = `toddgit@scm0.fdh.bz:fdh/hbe.git`.
