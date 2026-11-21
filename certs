@@ -15,14 +15,16 @@
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 # certs - TLS expiry for a config section, or for host:port arguments.
+# Invoked as showcert, it is a one-host change check against a field snapshot.
 #
-#   certs [-v] [-c conf] [-s sections] [-r regex]
-#   certs [-v] host:port [host:port ...]
-#   certs [-v] host port [host port ...]
+#   certs [-v] [-S sni] [-c conf] [-s sections] [-r regex]
+#   certs [-v] [-S sni] host:port [host:port ...]
+#   showcert [-v] [-q] [-n] [-f] [-o] [-s sni] host:port
 #
 # Host arguments do not open the conf. The port is explicit.
 # Exit 0 when every host returns a certificate, 1 when any fails, 2 on bad usage.
 # Archive: $TLS_PL_ROOT or ~/var/tls-pl. Budgets: TLS_PL_INFLIGHT, TLS_PL_BUDGET, TLS_PL_LOOKUP.
+# showcert snapshots: $root/seen/<host>_<port>.txt. The diff is computed here.
 
 use strict;
 use warnings;
@@ -40,10 +42,21 @@ use Time::HiRes qw(time alarm);
 use Time::Local qw(timegm_modern);
 
 sub usage {
-	warn "usage: certs [-v] [-c conf] [-s sections] [-r regex]\n";
-	warn "       certs [-v] host:port [host:port ...]\n";
-	warn "       certs [-v] host port [host port ...]\n";
+	warn "usage: certs [-v] [-S sni] [-c conf] [-s sections] [-r regex]\n";
+	warn "       certs [-v] [-S sni] host:port [host:port ...]\n";
+	warn "       certs [-v] [-S sni] host port [host port ...]\n";
 	return;
+}
+
+sub usage_show {
+	warn "usage: showcert [-v] [-q] [-n] [-f] [-o] [-s sni] host:port\n";
+	return;
+}
+
+sub invoked_as_showcert {
+	my $name = $0;
+	$name =~ s{.*/}{};
+	return $name eq 'showcert';
 }
 
 sub iso_epoch {
@@ -193,7 +206,7 @@ sub tls_start {
 		$job->{fh},
 		SSL_startHandshake => 0,
 		SSL_verify_mode    => SSL_VERIFY_NONE,
-		SSL_hostname       => $job->{host},
+		SSL_hostname       => ($job->{sni} // $job->{host}),
 	);
 	unless ($ssl) {
 		return fail_job($job, 'ssl: ' . (IO::Socket::SSL::errstr() // 'start failed'));
@@ -230,6 +243,7 @@ sub take_cert {
 	}
 	$job->{record} = cert_record($ssl, \@chain);
 	$job->{pem} = cert_body(\@chain);
+	$job->{pems} = pem_list(\@chain);
 	eval { $ssl->close };
 	delete $job->{fh};
 	$job->{state} = 'done';
@@ -270,6 +284,19 @@ sub cert_record {
 	};
 }
 
+sub pem_list {
+	my ($chain) = @_;
+	my @pems;
+	for my $cert (@$chain) {
+		next unless $cert;
+		my $pem = Net::SSLeay::PEM_get_string_X509($cert) // '';
+		next if $pem eq '';
+		$pem .= "\n" if $pem !~ /\n\z/;
+		push @pems, $pem;
+	}
+	return \@pems;
+}
+
 sub cert_body {
 	my ($chain) = @_;
 	my @out = ("---\n", "Certificate chain\n");
@@ -301,9 +328,7 @@ sub save_chain {
 	my ($root, $job) = @_;
 	return unless $root && $job->{state} eq 'done';
 	return unless defined $job->{pem} && $job->{pem} ne '';
-	my $label = $job->{host} . '_' . $job->{port};
-	$label =~ s/[^A-Za-z0-9._-]/_/g;
-	$label = 'host' if $label eq '';
+	my $label = host_label($job->{host}, $job->{port});
 	my $year = (localtime)[5] + 1900;
 	my $hash = unpack('H*', sha1($job->{pem}));
 	my $dir = "$root/certs/$year";
@@ -415,6 +440,7 @@ sub start_job {
 	my $job = {
 		host     => $target->{host},
 		port     => $target->{port} + 0,
+		sni      => $target->{sni} // $target->{host},
 		deadline => time() + $budget,
 		state    => 'connect',
 		want     => 'write',
@@ -485,6 +511,8 @@ sub drive {
 	my $budget = $opt{budget} // 12;
 	my $lookup_budget = $opt{lookup} // 3;
 	my $root = $opt{root};
+	my $write_index = $opt{index};
+	$write_index = 1 unless defined $write_index;
 	my @queue = @$targets;
 	my @live;
 	my @done;
@@ -492,7 +520,7 @@ sub drive {
 		my ($job) = @_;
 		save_chain($root, $job) if $root;
 		push @done, $job;
-		write_index($root, @done) if $root;
+		write_index($root, @done) if $root && $write_index;
 	};
 	while (@queue || @live) {
 		if (@queue && @live < $limit) {
@@ -628,6 +656,186 @@ sub budget_opts {
 	return %opt;
 }
 
+sub host_label {
+	my ($host, $port) = @_;
+	my $label = $host . '_' . $port;
+	$label =~ s/[^A-Za-z0-9._-]/_/g;
+	return 'host' if $label eq '';
+	return $label;
+}
+
+sub seen_path {
+	my ($root, $host, $port) = @_;
+	return "$root/seen/" . host_label($host, $port) . ".txt";
+}
+
+sub snapshot_keys {
+	return qw(
+		subject issuer not_before not_after earliest_not_after
+		earliest_at serial sha256 bits key chain
+	);
+}
+
+sub snapshot_text {
+	my ($rec) = @_;
+	my @lines;
+	for my $key (snapshot_keys()) {
+		push @lines, $key . ': ' . cell($rec->{$key});
+	}
+	for my $name (sort @{ $rec->{dns} // [] }) {
+		push @lines, 'san: ' . cell($name);
+	}
+	return join("\n", @lines) . "\n";
+}
+
+sub parse_snapshot {
+	my ($text) = @_;
+	my (%one, %san);
+	for my $line (split /\n/, $text // '') {
+		next if $line eq '';
+		my ($key, $val) = split /: /, $line, 2;
+		next unless defined $key && $key ne '';
+		$val = '' unless defined $val;
+		if ($key eq 'san') {
+			$san{$val} = 1;
+		} else {
+			$one{$key} = $val;
+		}
+	}
+	return (\%one, \%san);
+}
+
+sub field_diff {
+	my ($old, $new) = @_;
+	my ($of, $os) = parse_snapshot($old);
+	my ($nf, $ns) = parse_snapshot($new);
+	my @out;
+	my %keys = map { $_ => 1 } (snapshot_keys(), keys %$of, keys %$nf);
+	for my $key (snapshot_keys()) {
+		next unless $keys{$key};
+		my $ov = $of->{$key} // '';
+		my $nv = $nf->{$key} // '';
+		next if $ov eq $nv;
+		push @out, $key, "- $ov", "+ $nv";
+		delete $keys{$key};
+	}
+	for my $key (sort keys %keys) {
+		next if $key eq 'san';
+		my $ov = $of->{$key} // '';
+		my $nv = $nf->{$key} // '';
+		next if $ov eq $nv && exists $of->{$key} && exists $nf->{$key};
+		next if !exists $of->{$key} && !exists $nf->{$key};
+		next if $ov eq $nv;
+		push @out, $key, "- $ov", "+ $nv";
+	}
+	my @gone = grep { !$ns->{$_} } sort keys %$os;
+	my @added = grep { !$os->{$_} } sort keys %$ns;
+	if (@gone || @added) {
+		push @out, 'san';
+		push @out, "- $_" for @gone;
+		push @out, "+ $_" for @added;
+	}
+	return join("\n", @out);
+}
+
+sub write_text_file {
+	my ($path, $body) = @_;
+	my $dir = $path;
+	$dir =~ s{/[^/]+\z}{};
+	make_path($dir, { mode => 0700 });
+	chmod 0700, $dir;
+	my $tmp = "$path.tmp.$$";
+	my $old = umask 077;
+	my $ok = open my $fh, '>', $tmp;
+	if (!$ok) {
+		umask $old;
+		return;
+	}
+	binmode $fh;
+	print $fh $body;
+	my $closed = close $fh;
+	umask $old;
+	if (!$closed || !rename($tmp, $path)) {
+		unlink $tmp;
+		return;
+	}
+	chmod 0600, $path;
+	return 1;
+}
+
+sub read_text_file {
+	my ($path) = @_;
+	open my $fh, '<', $path or return;
+	local $/;
+	my $text = <$fh>;
+	close $fh;
+	return $text // '';
+}
+
+# Returns new, same, or changed. A matching field set is left on disk.
+sub apply_snapshot {
+	my ($root, $job) = @_;
+	my $text = snapshot_text($job->{record});
+	my $path = seen_path($root, $job->{host}, $job->{port});
+	$job->{snap} = $text;
+	$job->{snap_path} = $path;
+	if (!-e $path) {
+		write_text_file($path, $text);
+		return 'new';
+	}
+	my $old = read_text_file($path);
+	$old = '' unless defined $old;
+	if ($old eq $text) {
+		return 'same';
+	}
+	my $diff = field_diff($old, $text);
+	if ($diff eq '') {
+		return 'same';
+	}
+	rename($path, "$path.prev");
+	write_text_file($path, $text);
+	$job->{diff} = $diff;
+	return 'changed';
+}
+
+sub write_o_pems {
+	my ($pems) = @_;
+	return unless $pems && @$pems;
+	for my $i (0 .. $#$pems) {
+		open my $fh, '>', "$i.pem" or die "pem: $!\n";
+		binmode $fh;
+		print $fh $pems->[$i];
+		close $fh or die "pem: $!\n";
+	}
+	return;
+}
+
+sub print_verbose {
+	my ($rec) = @_;
+	printf "\tSerialNumber %s\n", $rec->{serial} // '';
+	foreach my $alias (sort @{ $rec->{dns} // [] }) {
+		printf "\talias %s\n", $alias;
+	}
+	return;
+}
+
+sub report_show {
+	my ($job, $kind, $quiet, $force, $verbose) = @_;
+	if ($kind eq 'new') {
+		print "New cert\n";
+		print $job->{snap};
+	} elsif ($kind eq 'changed') {
+		print "Cert changed\n";
+		print $job->{diff}, "\n" if defined $job->{diff} && $job->{diff} ne '';
+		print $job->{snap} if $force;
+	} else {
+		print "No change\n" unless $quiet;
+		print $job->{snap} if $force;
+	}
+	print_verbose($job->{record}) if $verbose;
+	return;
+}
+
 sub report {
 	my ($verbose, @jobs) = @_;
 	my @ok = grep { ($_->{state} // '') eq 'done' } @jobs;
@@ -657,11 +865,7 @@ sub report {
 			show_date($rec->{not_after}),
 			$cn,
 			$job->{host} . ':' . $job->{port};
-		next unless $verbose;
-		printf "\tSerialNumber %s\n", $rec->{serial} // '';
-		foreach my $alias (sort @{ $rec->{dns} // [] }) {
-			printf "\talias %s\n", $alias;
-		}
+		print_verbose($rec) if $verbose;
 	}
 	for my $job (@bad) {
 		printf "fail %s:%d %s\n", $job->{host}, $job->{port}, $job->{error} // 'failed';
@@ -669,11 +873,23 @@ sub report {
 	return;
 }
 
-our ($opt_c, $opt_s, $opt_r, $opt_v);
-getopts('c:s:r:v') or do { usage(); exit 2; };
+our ($opt_c, $opt_s, $opt_r, $opt_v, $opt_S, $opt_f, $opt_n, $opt_o, $opt_q);
+my $show = invoked_as_showcert();
+if ($show) {
+	getopts('fnoqs:v') or do { usage_show(); exit 2; };
+} else {
+	getopts('c:S:s:r:v') or do { usage(); exit 2; };
+}
 
 my @targets;
-if (@ARGV) {
+if ($show) {
+	@targets = parse_args(@ARGV);
+	if (@targets != 1) {
+		usage_show();
+		exit 2;
+	}
+	$targets[0]{sni} = $opt_s if defined $opt_s && $opt_s ne '';
+} elsif (@ARGV) {
 	if (defined $opt_c || defined $opt_s || defined $opt_r) {
 		warn "host arguments skip the config\n";
 	}
@@ -682,21 +898,54 @@ if (@ARGV) {
 		usage();
 		exit 2;
 	}
+	if (defined $opt_S && $opt_S ne '') {
+		$_->{sni} = $opt_S for @targets;
+	}
 } else {
 	$opt_c = ($ENV{HOME} // '') . "/.config/certs/conf" unless defined $opt_c;
 	$opt_s = "check" unless defined $opt_s;
 	@targets = targets_from_config($opt_c, $opt_s, $opt_r);
+	if (defined $opt_S && $opt_S ne '') {
+		$_->{sni} = $opt_S for @targets;
+	}
 }
 
 my $home = $ENV{HOME} // '/tmp';
 my $root = $ENV{TLS_PL_ROOT} // "$home/var/tls-pl";
+
+if ($show && defined $opt_n) {
+	my $path = seen_path($root, $targets[0]{host}, $targets[0]{port});
+	my $text = read_text_file($path);
+	if (!defined $text) {
+		printf "No data retrieved for %s:%d\n", $targets[0]{host}, $targets[0]{port};
+		exit 1;
+	}
+	print $text;
+	exit 0;
+}
+
 my @jobs;
 if (@targets) {
 	@jobs = drive(
 		\@targets,
-		root => $root,
+		root  => $root,
+		index => ($show ? 0 : 1),
 		budget_opts(),
 	);
+}
+if ($show) {
+	my $job = $jobs[0];
+	if (!$job || ($job->{state} // '') ne 'done') {
+		my $host = $job ? $job->{host} : $targets[0]{host};
+		my $port = $job ? $job->{port} : $targets[0]{port};
+		my $err = $job ? ($job->{error} // 'failed') : 'failed';
+		printf "fail %s:%d %s\n", $host, $port, $err;
+		exit 1;
+	}
+	my $kind = apply_snapshot($root, $job);
+	report_show($job, $kind, defined $opt_q, defined $opt_f, defined $opt_v);
+	write_o_pems($job->{pems}) if defined $opt_o;
+	exit 0;
 }
 report(defined $opt_v, @jobs);
 exit((grep { ($_->{state} // '') ne 'done' } @jobs) ? 1 : 0);

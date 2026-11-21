@@ -22,6 +22,12 @@ Enabled ports in the live conf are implicit TLS, plus `rt-tracker.medadeptcloud.
 
 ## showcert
 
-`~/bin/showcert` is not in this repo. It shells to `openssl s_client` and caches PEM under `~/var/cache/certs`. `certs` no longer calls it. Replacing it with a wrapper around `certs` is deferred until `certs` can do `-s`, `-q`, `-n`, `-f`, `-o`, and the cache diff.
+Invoked as `showcert` (symlink to this program), `certs` is a one-host change check. `-s` is the SNI name. `certs -s` stays the config section. `certs -S` sets SNI for a table run or a sweep.
+
+The snapshot is `$TLS_PL_ROOT/seen/<host>_<port>.txt` (default `~/var/tls-pl/seen/`). Fields are subject, issuer, dates, earliest notAfter, serial, sha256, key size, key type, chain length, and one `san:` line per DNS name. Version and cipher are not compared. A change prints a field diff from Perl. The previous snapshot is kept as `.prev`. Hashed PEMs still go under `certs/YYYY/`. Showcert mode does not rewrite `expiry.tsv`. The sweep does not write `seen/`.
+
+`-q` prints only for a new cert, a change, or a failure. `-f` prints the snapshot. `-n` prints the saved snapshot and does not connect. `-o` writes `0.pem`, `1.pem`, … from memory. `-v` is the serial and alias lines.
+
+`~/var/cache/certs` belongs to the old `s_client` program, kept as `~/bin/showcert.s_client`. Sourced 20261119.
 
 Push target for this repo, when a push is asked for: `origin` = `toddgit@scm0.fdh.bz:fdh/hbe.git`.
