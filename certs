@@ -958,7 +958,7 @@ sub use_now_name {
 }
 
 # What would move this algorithm to USE_NOW. Empty when it is already there
-# or the category is not asking for a replacement.
+# or this name has no mapped replacement.
 sub use_now_equivalent {
 	my ($area, $name) = @_;
 	return '' unless defined $name && $name ne '';
@@ -1000,41 +1000,66 @@ sub use_now_equivalent {
 	return '';
 }
 
+# Right-hand column. Already-acceptable names point at themselves.
+# UNKNOWN and INFO stay marked unknown instead of inventing a target.
+sub best_target {
+	my ($area, $name, $cat) = @_;
+	return '?' if $cat eq 'UNKNOWN' || $cat eq 'INFO';
+	if ($cat eq 'USE_NOW' || $cat eq 'FINE_TODAY') {
+		return $name;
+	}
+	my $eq = use_now_equivalent($area, $name);
+	return $eq ne '' ? $eq : '?';
+}
+
+sub advice_rows {
+	my ($items) = @_;
+	my $legend = '(N)egotiated/(A)dvertised';
+	my @rows;
+	for my $item (@$items) {
+		my $mark = ($item->{kind} // '') eq 'used' ? 'N' : 'A';
+		push @rows, ["$mark $item->{name}", best_target($item->{area}, $item->{name}, $item->{category})];
+	}
+	my $width = length $legend;
+	for my $row (@rows) {
+		$width = length $row->[0] if length $row->[0] > $width;
+	}
+	my @lines = (sprintf '  %-*s -> Best', $width, $legend);
+	for my $row (@rows) {
+		push @lines, sprintf '  %-*s -> %s', $width, @$row;
+	}
+	return @lines;
+}
+
 sub audit_lines {
 	my ($facts) = @_;
 	my (%seen, %items);
+	my $seq = 0;
 	for my $fact (@$facts) {
 		my $found = classify_alg($fact->{area}, $fact->{name}, $fact->{self_signed});
-		my $label = $fact->{kind} . ':' . $fact->{name};
+		my $label = ($fact->{kind} // '') . ':' . $fact->{name};
 		next if $seen{ $found->{category} }{$label}++;
 		push @{ $items{ $found->{category} } }, {
-			label => $label,
-			area  => $fact->{area},
-			name  => $fact->{name},
+			kind     => $fact->{kind} // '',
+			area     => $fact->{area},
+			name     => $fact->{name},
+			category => $found->{category},
+			seq      => $seq++,
 		};
 	}
 	my @out;
+	my $any = 0;
 	for my $cat (qw(NEVER_USE REMOVE_SHORT_PLAN FINE_ON_A_CLOCK FINE_TODAY USE_NOW UNKNOWN INFO)) {
 		next unless $items{$cat} && @{ $items{$cat} };
+		$any = 1;
+		my @sorted = sort {
+			(($a->{kind} eq 'used') ? 0 : 1) <=> (($b->{kind} eq 'used') ? 0 : 1)
+				|| $a->{seq} <=> $b->{seq};
+		} @{ $items{$cat} };
 		push @out, audit_label($cat);
-		push @out, join(', ', map { $_->{label} } @{ $items{$cat} });
-		next if $cat eq 'FINE_TODAY' || $cat eq 'USE_NOW' || $cat eq 'UNKNOWN' || $cat eq 'INFO';
-		my (@advice, %advice_seen, %targets);
-		for my $item (@{ $items{$cat} }) {
-			my $eq = use_now_equivalent($item->{area}, $item->{name});
-			next if $eq eq '';
-			$targets{$eq}++;
-			my $line = "$item->{label} to Good to go: $eq";
-			next if $advice_seen{$line}++;
-			push @advice, $line;
-		}
-		if (keys(%targets) == 1) {
-			my ($only) = keys %targets;
-			push @out, "  to Good to go: $only";
-		} else {
-			push @out, map { "  $_" } @advice;
-		}
+		push @out, advice_rows(\@sorted);
 	}
+	unshift @out, 'Security advice:' if $any;
 	return @out;
 }
 
@@ -1127,9 +1152,49 @@ sub audit_self_test {
 		$fail++;
 	}
 	my $text = join("\n", @lines);
-	my $ok_shape = $text =~ /^Remove ASAP:\nadvertised:TLS_RSA_WITH_RC4_128_SHA\n  to Good to go: TLS_AES_256_GCM_SHA384\nGood for a bit:\nadvertised:RSA-2048\n  to Good to go: ML-DSA-65\nGood to go:\nused:TLS 1\.3, used:TLS_AES_256_GCM_SHA384\z/;
+	my @sample = audit_lines([
+		{ area => 'protocol', kind => 'used', name => 'TLS 1.2' },
+		{ area => 'cipher', kind => 'used', name => 'ECDHE-RSA-AES128-GCM-SHA256' },
+		{ area => 'cert_key', kind => 'advertised', name => 'RSA-2048' },
+		{ area => 'cert_sig', kind => 'advertised', name => 'sha256WithRSAEncryption' },
+	]);
+	my $sample_text = join("\n", @sample);
+	my $ok_shape = $sample_text =~ /\ASecurity advice:\nGood for a bit:\n  \(N\)egotiated\/\(A\)dvertised +-> Best\n  N TLS 1\.2 +-> TLS 1\.3\n  N ECDHE-RSA-AES128-GCM-SHA256 +-> TLS_AES_128_GCM_SHA256\n  A RSA-2048 +-> ML-DSA-65\n  A sha256WithRSAEncryption +-> ML-DSA-65\z/;
 	if (!$ok_shape) {
-		print "FAIL audit lines:\n$text\n";
+		print "FAIL audit lines:\n$sample_text\n";
+		$fail++;
+	}
+	my $arrow = -1;
+	my $aligned = 1;
+	for my $line (@sample) {
+		next unless $line =~ /->/;
+		my $at = index($line, '->');
+		$arrow = $at if $arrow < 0;
+		$aligned = 0 if $at != $arrow;
+	}
+	if (!$aligned || $arrow < 0) {
+		print "FAIL arrow alignment:\n$sample_text\n";
+		$fail++;
+	}
+	my @chain = audit_lines([
+		{ area => 'cert_key', kind => 'advertised', name => 'RSA-2048' },
+		{ area => 'cert_key', kind => 'advertised', name => 'RSA-2048' },
+		{ area => 'cert_key', kind => 'advertised', name => 'RSA-4096' },
+		{ area => 'cert_sig', kind => 'advertised', name => 'sha256WithRSAEncryption' },
+		{ area => 'cert_sig', kind => 'advertised', name => 'sha1WithRSAEncryption', self_signed => 1 },
+	]);
+	my $chain_text = join("\n", @chain);
+	my $rsa2048 = () = $chain_text =~ /A RSA-2048/g;
+	if ($rsa2048 != 1
+		|| $chain_text !~ /A RSA-4096 +-> ML-DSA-87/
+		|| $chain_text !~ /A sha256WithRSAEncryption +-> ML-DSA-65/
+		|| $chain_text !~ /INFO\n(?:.*\n)*  A sha1WithRSAEncryption +-> \?/) {
+		print "FAIL advertised enumeration:\n$chain_text\n";
+		$fail++;
+	}
+	if ($text !~ /Good to go:\n  \(N\)egotiated\/\(A\)dvertised +-> Best\n  N TLS 1\.3 +-> TLS 1\.3\n  N TLS_AES_256_GCM_SHA384 +-> TLS_AES_256_GCM_SHA384/
+		|| $text !~ /Remove ASAP:\n  \(N\)egotiated\/\(A\)dvertised +-> Best\n  A TLS_RSA_WITH_RC4_128_SHA +-> TLS_AES_256_GCM_SHA384/) {
+		print "FAIL mixed sections:\n$text\n";
 		$fail++;
 	}
 	my $pad = detail_pad();
@@ -1157,7 +1222,9 @@ sub audit_self_test {
 		$fail++;
 		last;
 	}
-	if ($buf !~ /^\Q$pad\E  to Good to go: ML-DSA-65$/m) {
+	if ($buf !~ /^\Q$pad\ESecurity advice:$/m
+		|| $buf !~ /^\Q$pad\E  \(N\)egotiated\/\(A\)dvertised +-> Best$/m
+		|| $buf !~ /^\Q$pad\E  A RSA-2048 +-> ML-DSA-65$/m) {
 		print "FAIL advice indent:\n$buf\n";
 		$fail++;
 	}
@@ -1165,7 +1232,7 @@ sub audit_self_test {
 		printf "%d audit checks failed\n", $fail;
 		exit 1;
 	}
-	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 4;
+	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 7;
 	return;
 }
 
