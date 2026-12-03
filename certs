@@ -1063,19 +1063,12 @@ sub audit_lines {
 	return @out;
 }
 
-my $audit_banner_done;
-
 sub print_audit {
 	my ($rec) = @_;
 	return unless $rec && $rec->{algs};
 	my @lines = audit_lines($rec->{algs});
 	return unless @lines;
 	my $pad = detail_pad();
-	unless ($audit_banner_done) {
-		my $rules = audit_rules();
-		printf "%srules %s as_of %s\n", $pad, $rules->{rules_version}, $rules->{as_of};
-		$audit_banner_done = 1;
-	}
 	print "$pad$_\n" for @lines;
 	return;
 }
@@ -1228,11 +1221,15 @@ sub audit_self_test {
 		print "FAIL advice indent:\n$buf\n";
 		$fail++;
 	}
+	if ($buf =~ /rules \d+ as_of/) {
+		print "FAIL rules banner still printed:\n$buf\n";
+		$fail++;
+	}
 	if ($fail) {
 		printf "%d audit checks failed\n", $fail;
 		exit 1;
 	}
-	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 7;
+	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 8;
 	return;
 }
 
