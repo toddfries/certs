@@ -943,6 +943,14 @@ sub audit_label {
 	return $label{$cat} // $cat;
 }
 
+# Width of the Days column in the table. Detail lines use this plus the
+# following space so they start in the 1st Valid column.
+sub days_column_width { 4 }
+
+sub detail_pad {
+	return ' ' x (days_column_width() + 1);
+}
+
 sub use_now_name {
 	my ($key) = @_;
 	my $table = audit_rules()->{use_now} // {};
@@ -1037,12 +1045,13 @@ sub print_audit {
 	return unless $rec && $rec->{algs};
 	my @lines = audit_lines($rec->{algs});
 	return unless @lines;
+	my $pad = detail_pad();
 	unless ($audit_banner_done) {
 		my $rules = audit_rules();
-		printf "rules %s as_of %s\n", $rules->{rules_version}, $rules->{as_of};
+		printf "%srules %s as_of %s\n", $pad, $rules->{rules_version}, $rules->{as_of};
 		$audit_banner_done = 1;
 	}
-	print "$_\n" for @lines;
+	print "$pad$_\n" for @lines;
 	return;
 }
 
@@ -1123,19 +1132,49 @@ sub audit_self_test {
 		print "FAIL audit lines:\n$text\n";
 		$fail++;
 	}
+	my $pad = detail_pad();
+	my $row = sprintf '%' . days_column_width() . 'd %19s', 167, '2026-11-02 00:00:00';
+	my $date_at = index($row, '2026-11-02');
+	if (length($pad) != $date_at || $pad =~ /\S/) {
+		printf "FAIL detail pad len %d date column %d\n", length($pad), $date_at;
+		$fail++;
+	}
+	my $buf = '';
+	open my $out, '>', \$buf or die "cannot capture audit output: $!";
+	my $prev = select $out;
+	print_audit({
+		algs => [
+			{ area => 'cert_key', kind => 'advertised', name => 'RSA-2048' },
+		],
+	});
+	print_verbose({ serial => 'abc', dns => ['example.com'] });
+	select $prev;
+	close $out;
+	for my $line (split /\n/, $buf) {
+		next if $line eq '';
+		next if index($line, $pad) == 0;
+		print "FAIL indent: [$line]\n";
+		$fail++;
+		last;
+	}
+	if ($buf !~ /^\Q$pad\E  to Good to go: ML-DSA-65$/m) {
+		print "FAIL advice indent:\n$buf\n";
+		$fail++;
+	}
 	if ($fail) {
 		printf "%d audit checks failed\n", $fail;
 		exit 1;
 	}
-	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 1;
+	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 4;
 	return;
 }
 
 sub print_verbose {
 	my ($rec) = @_;
-	printf "\tSerialNumber %s\n", $rec->{serial} // '';
+	my $pad = detail_pad();
+	printf "%sSerialNumber %s\n", $pad, $rec->{serial} // '';
 	foreach my $alias (sort @{ $rec->{dns} // [] }) {
-		printf "\talias %s\n", $alias;
+		printf "%salias %s\n", $pad, $alias;
 	}
 	return;
 }
@@ -1173,8 +1212,9 @@ sub report {
 		$a->{host} cmp $b->{host} || $a->{port} <=> $b->{port};
 	} @bad;
 
-	my $header = "%4s %19s %19s %s (%s)\n";
-	my $format = "%4d %19s %19s %s (%s)\n";
+	my $days_width = days_column_width();
+	my $header = "%${days_width}s %19s %19s %s (%s)\n";
+	my $format = "%${days_width}d %19s %19s %s (%s)\n";
 	printf $header, "Days", "1st Valid", "Last Valid", "Subject", "Host";
 	for my $job (@ok) {
 		my $rec = $job->{record} // {};
