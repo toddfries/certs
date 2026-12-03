@@ -931,6 +931,18 @@ sub classify_alg {
 	return { category => $category, id => $rule->{id}, source => $rule->{source} };
 }
 
+sub audit_label {
+	my ($cat) = @_;
+	my %label = (
+		NEVER_USE          => 'Remove ASAP:',
+		REMOVE_SHORT_PLAN  => 'Remove as able soon:',
+		FINE_ON_A_CLOCK    => 'Good for a bit:',
+		FINE_TODAY         => 'Good for longer:',
+		USE_NOW            => 'Good to go:',
+	);
+	return $label{$cat} // $cat;
+}
+
 sub audit_lines {
 	my ($facts) = @_;
 	my (%seen, %items);
@@ -943,7 +955,7 @@ sub audit_lines {
 	my @out;
 	for my $cat (qw(NEVER_USE REMOVE_SHORT_PLAN FINE_ON_A_CLOCK FINE_TODAY USE_NOW UNKNOWN INFO)) {
 		next unless $items{$cat} && @{ $items{$cat} };
-		push @out, $cat;
+		push @out, audit_label($cat);
 		push @out, join(', ', @{ $items{$cat} });
 	}
 	return @out;
@@ -1010,7 +1022,7 @@ sub audit_self_test {
 		{ area => 'cert_key', kind => 'advertised', name => 'RSA-2048' },
 	]);
 	my $text = join("\n", @lines);
-	my $ok_shape = $text =~ /^NEVER_USE\nadvertised:TLS_RSA_WITH_RC4_128_SHA\nFINE_ON_A_CLOCK\nadvertised:RSA-2048\nUSE_NOW\nused:TLS 1\.3, used:TLS_AES_256_GCM_SHA384\z/;
+	my $ok_shape = $text =~ /^Remove ASAP:\nadvertised:TLS_RSA_WITH_RC4_128_SHA\nGood for a bit:\nadvertised:RSA-2048\nGood to go:\nused:TLS 1\.3, used:TLS_AES_256_GCM_SHA384\z/;
 	if (!$ok_shape) {
 		print "FAIL audit lines:\n$text\n";
 		$fail++;

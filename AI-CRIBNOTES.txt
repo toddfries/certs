@@ -28,7 +28,7 @@ The snapshot is `$TLS_PL_ROOT/seen/<host>_<port>.txt` (default `~/var/tls-pl/see
 
 `-q` prints only for a new cert, a change, or a failure. `-f` prints the snapshot. `-n` prints the saved snapshot and does not connect. `-o` writes `0.pem`, `1.pem`, … from memory. `-v` is the serial and alias lines.
 
-Every successful host also prints algorithm categories from `certs-rules.json` (`rules_version`, `as_of`). A category is printed only when something matched, worst first: NEVER_USE, REMOVE_SHORT_PLAN, FINE_ON_A_CLOCK, FINE_TODAY, USE_NOW, then UNKNOWN and INFO. Each name is prefixed `used:` (negotiated version and cipher) or `advertised:` (key and signature on each certificate the server sent). LibreSSL does not return the server's offered cipher list on this handshake, so offered suites are not classified yet. `--self-test` checks the rule table.
+Every successful host also prints algorithm categories from `certs-rules.json` (`rules_version`, `as_of`). A category is printed only when something matched, worst first. The printed lines are "Remove ASAP:", "Remove as able soon:", "Good for a bit:", "Good for longer:", and "Good to go:" for NEVER_USE, REMOVE_SHORT_PLAN, FINE_ON_A_CLOCK, FINE_TODAY, and USE_NOW. UNKNOWN and INFO keep those words. Each name is prefixed `used:` (negotiated version and cipher) or `advertised:` (key and signature on each certificate the server sent). LibreSSL does not return the server's offered cipher list on this handshake, so offered suites are not classified yet. `--self-test` checks the rule table.
 
 `~/var/cache/certs` belongs to the old `s_client` program, kept as `~/bin/showcert.s_client`. Sourced 20261119.
 
