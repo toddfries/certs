@@ -943,6 +943,55 @@ sub audit_label {
 	return $label{$cat} // $cat;
 }
 
+sub use_now_name {
+	my ($key) = @_;
+	my $table = audit_rules()->{use_now} // {};
+	return $table->{$key} // '';
+}
+
+# What would move this algorithm to USE_NOW. Empty when it is already there
+# or the category is not asking for a replacement.
+sub use_now_equivalent {
+	my ($area, $name) = @_;
+	return '' unless defined $name && $name ne '';
+	if ($area eq 'protocol') {
+		return '' if $name eq 'TLS 1.3';
+		return use_now_name('protocol');
+	}
+	if ($area eq 'cipher') {
+		return '' if $name =~ /^TLS_AES_(?:256_GCM_SHA384|128_GCM_SHA256)$/
+			|| $name eq 'TLS_CHACHA20_POLY1305_SHA256'
+			|| $name eq 'TLS_AES_128_CCM_SHA256';
+		return use_now_name('cipher_chacha') if $name =~ /CHACHA/i;
+		return use_now_name('cipher_aes128') if $name =~ /AES[_-]?128/i;
+		return use_now_name('cipher_aes256');
+	}
+	if ($area eq 'group') {
+		return '' if $name =~ /MLKEM|ML-KEM/i;
+		return use_now_name('group_p256') if $name =~ /secp256|P-?256|prime256/i;
+		return use_now_name('group_p384') if $name =~ /secp384|P-?384|secp521|P-?521/i;
+		return use_now_name('group_x25519');
+	}
+	if ($area eq 'cert_key') {
+		return '' if $name =~ /ML-?DSA|SLH-?DSA/i;
+		return use_now_name('ml_dsa_44') if $name =~ /^Ed25519$/i || $name =~ /^ECDSA-P(?:192|224|256)$/i;
+		return use_now_name('ml_dsa_65') if $name =~ /^ECDSA-P384$/i;
+		return use_now_name('ml_dsa_87') if $name =~ /^ECDSA-P521$/i || $name =~ /^Ed448$/i;
+		return use_now_name('ml_dsa_87') if $name =~ /^RSA-(\d+)$/ && $1 >= 4096;
+		return use_now_name('ml_dsa_65') if $name =~ /^(?:RSA|DSA)/i || $name =~ /^ECDSA/i;
+		return '';
+	}
+	if ($area eq 'cert_sig') {
+		return '' if $name =~ /ML-?DSA|SLH-?DSA/i;
+		return use_now_name('ml_dsa_87') if $name =~ /sha-?512|ed448/i;
+		return use_now_name('ml_dsa_65') if $name =~ /sha-?384/i;
+		return use_now_name('ml_dsa_44') if $name =~ /ed25519/i || ($name =~ /ecdsa/i && $name =~ /sha-?256/i);
+		return use_now_name('ml_dsa_65') if $name =~ /sha-?256|sha-?1|md5|rsa/i;
+		return '';
+	}
+	return '';
+}
+
 sub audit_lines {
 	my ($facts) = @_;
 	my (%seen, %items);
@@ -950,13 +999,33 @@ sub audit_lines {
 		my $found = classify_alg($fact->{area}, $fact->{name}, $fact->{self_signed});
 		my $label = $fact->{kind} . ':' . $fact->{name};
 		next if $seen{ $found->{category} }{$label}++;
-		push @{ $items{ $found->{category} } }, $label;
+		push @{ $items{ $found->{category} } }, {
+			label => $label,
+			area  => $fact->{area},
+			name  => $fact->{name},
+		};
 	}
 	my @out;
 	for my $cat (qw(NEVER_USE REMOVE_SHORT_PLAN FINE_ON_A_CLOCK FINE_TODAY USE_NOW UNKNOWN INFO)) {
 		next unless $items{$cat} && @{ $items{$cat} };
 		push @out, audit_label($cat);
-		push @out, join(', ', @{ $items{$cat} });
+		push @out, join(', ', map { $_->{label} } @{ $items{$cat} });
+		next if $cat eq 'FINE_TODAY' || $cat eq 'USE_NOW' || $cat eq 'UNKNOWN' || $cat eq 'INFO';
+		my (@advice, %advice_seen, %targets);
+		for my $item (@{ $items{$cat} }) {
+			my $eq = use_now_equivalent($item->{area}, $item->{name});
+			next if $eq eq '';
+			$targets{$eq}++;
+			my $line = "$item->{label} to Good to go: $eq";
+			next if $advice_seen{$line}++;
+			push @advice, $line;
+		}
+		if (keys(%targets) == 1) {
+			my ($only) = keys %targets;
+			push @out, "  to Good to go: $only";
+		} else {
+			push @out, map { "  $_" } @advice;
+		}
 	}
 	return @out;
 }
@@ -1021,8 +1090,35 @@ sub audit_self_test {
 		{ area => 'cipher', kind => 'advertised', name => 'TLS_RSA_WITH_RC4_128_SHA' },
 		{ area => 'cert_key', kind => 'advertised', name => 'RSA-2048' },
 	]);
+	my @equiv = (
+		['protocol', 'TLS 1.2', 'TLS 1.3'],
+		['protocol', 'SSLv3', 'TLS 1.3'],
+		['cipher', 'TLS_RSA_WITH_RC4_128_SHA', 'TLS_AES_256_GCM_SHA384'],
+		['cipher', 'TLS_RSA_WITH_AES_128_GCM_SHA256', 'TLS_AES_128_GCM_SHA256'],
+		['cipher', 'TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256', 'TLS_AES_128_GCM_SHA256'],
+		['cipher', 'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384', 'TLS_AES_256_GCM_SHA384'],
+		['cipher', 'TLS_AES_256_GCM_SHA384', ''],
+		['cipher', 'TLS_AES_128_CCM_SHA256', ''],
+		['group', 'x25519', 'X25519MLKEM768'],
+		['group', 'secp256r1', 'SecP256r1MLKEM768'],
+		['group', 'DHE-1024', 'X25519MLKEM768'],
+		['cert_key', 'RSA-2048', 'ML-DSA-65'],
+		['cert_key', 'RSA-1024', 'ML-DSA-65'],
+		['cert_key', 'ECDSA-P256', 'ML-DSA-44'],
+		['cert_key', 'ECDSA-P384', 'ML-DSA-65'],
+		['cert_sig', 'sha256WithRSAEncryption', 'ML-DSA-65'],
+		['cert_sig', 'sha1WithRSAEncryption', 'ML-DSA-65'],
+		['cert_sig', 'ecdsa-with-SHA256', 'ML-DSA-44'],
+	);
+	for my $row (@equiv) {
+		my ($area, $name, $want) = @$row;
+		my $got = use_now_equivalent($area, $name);
+		next if $got eq $want;
+		printf "FAIL equivalent %s %s got %s want %s\n", $area, $name, $got, $want;
+		$fail++;
+	}
 	my $text = join("\n", @lines);
-	my $ok_shape = $text =~ /^Remove ASAP:\nadvertised:TLS_RSA_WITH_RC4_128_SHA\nGood for a bit:\nadvertised:RSA-2048\nGood to go:\nused:TLS 1\.3, used:TLS_AES_256_GCM_SHA384\z/;
+	my $ok_shape = $text =~ /^Remove ASAP:\nadvertised:TLS_RSA_WITH_RC4_128_SHA\n  to Good to go: TLS_AES_256_GCM_SHA384\nGood for a bit:\nadvertised:RSA-2048\n  to Good to go: ML-DSA-65\nGood to go:\nused:TLS 1\.3, used:TLS_AES_256_GCM_SHA384\z/;
 	if (!$ok_shape) {
 		print "FAIL audit lines:\n$text\n";
 		$fail++;
@@ -1031,7 +1127,7 @@ sub audit_self_test {
 		printf "%d audit checks failed\n", $fail;
 		exit 1;
 	}
-	printf "audit checks %d\n", scalar(@cases) + 1;
+	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 1;
 	return;
 }
 

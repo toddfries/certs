@@ -1,7 +1,19 @@
 {
-  "rules_version": "1",
+  "rules_version": "2",
   "as_of": "2026-12-03",
   "unknown_source": "certs-rules.json",
+  "use_now": {
+    "protocol": "TLS 1.3",
+    "cipher_chacha": "TLS_CHACHA20_POLY1305_SHA256",
+    "cipher_aes128": "TLS_AES_128_GCM_SHA256",
+    "cipher_aes256": "TLS_AES_256_GCM_SHA384",
+    "group_x25519": "X25519MLKEM768",
+    "group_p256": "SecP256r1MLKEM768",
+    "group_p384": "SecP384r1MLKEM1024",
+    "ml_dsa_44": "ML-DSA-44",
+    "ml_dsa_65": "ML-DSA-65",
+    "ml_dsa_87": "ML-DSA-87"
+  },
   "protocol": [
     {"id": "R-001", "category": "NEVER_USE", "exact": ["SSLv2", "SSLv3"], "source": "RFC 6176; RFC 7568"},
     {"id": "R-002", "category": "REMOVE_SHORT_PLAN", "exact": ["TLS 1.0", "TLS 1.1"], "source": "RFC 8996"},
