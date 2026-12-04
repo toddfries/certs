@@ -1,35 +1,67 @@
 # AI-CRIBNOTES
 
-Project facts for the certs work only. Sourced 20261119 from this session's reads. Other programs in this tree are out of scope.
+Develop `certs` in this repo. It is no longer part of `hbe`. This repo has no git remote. Do not push, and do not push these files to `fdh/hbe.git`.
 
-## Handbook
+`~/bin/showcert` is a symlink to `certs`. Keep it a symlink. A shell wrapper would make `$0` `certs`, and `showcert -s` would become the config section. The rules file is found with `abs_path($0)`, so the symlink still loads `certs-rules.json` from this directory. The old openssl program is `~/bin/showcert.s_client`. Leave it. Do not read or write `~/var/cache/certs`.
 
-agent-core index 2026-10-29 ingested 2026-11-19. Local clone is `/home/todd/git/sw/agent-core`. `si/AGENTS.md` has no local rules. Session state is `.agent/session-state.md`. Deferrals are `.agent/future-todo.md` because the repo root holds many unrelated programs.
+When a session asks for the handbook, it is `/home/todd/git/sw/agent-core`. Collector behavior comes from `~/tls-pl-bits.md`. Category policy comes from `~/git/tex/docs/kb/tls-scanner-flagging-spec.md`. Do not invent a new break.
 
-## certs
+Copyright is ISC. Append the year on the copyright line when it changes.
 
-`certs` is the program. It reads `~/.config/certs/conf` through `ReadConf` and `Config::Tiny` when given no host arguments. `-s` defaults to `check`. `-r` is a key regex. A key is used when its value is greater than 0. Keys look like `host:port`.
+## Two commands
 
-`certs host:port` (or `host port`) does not open the conf. Several arguments share that path and one `select`. The port is explicit.
+The basename of `$0` selects the mode.
 
-Collection is the program in `~/tls-pl-bits.md`: nonblocking connect, `SSL_VERIFY_NONE`, one alarmed `getaddrinfo` between waits, 32 in flight, 12s host budget, 3s lookup budget. Env: `TLS_PL_INFLIGHT`, `TLS_PL_BUDGET`, `TLS_PL_LOOKUP`, `TLS_PL_ROOT`.
+`certs [-v] [-S sni] [-c conf] [-s sections] [-r regex]`, or the same with one or more `host:port` (or `host port`) arguments. No host arguments: read `~/.config/certs/conf` through ReadConf and Config::Tiny. `-s` defaults to `check`. A key `host:port` is used when its value is greater than 0. Sweep only the sections that were named. Host arguments do not open the conf. The port is explicit. Several hosts share one `select`. `-q` is not a certs flag.
 
-Archive root is `$TLS_PL_ROOT` or `~/var/tls-pl`. `expiry.tsv` is rewritten from the hosts this run finished. PEM files are `$root/certs/YYYY/<sha1>-<label>`, mode 0600, left in place when the path exists. This tree is separate from `~/var/cache/certs` and from `~/.local/imapidle`.
+`showcert [-v] [-q] [-n] [-f] [-o] [-s sni] host:port` is one host. `-s` is the SNI name. `certs -S` is SNI for a table or a sweep. `-n` prints the saved snapshot and does not connect. `-q` prints only for a new cert, a change, or a failure. `-f` prints the snapshot. `-o` writes `0.pem`, `1.pem`, … from memory.
 
-The table columns stay Days, 1st Valid, Last Valid, Subject, Host. Days is whole UTC days until the earliest `notAfter` in the chain. The two dates are the leaf, printed `YYYY-MM-DD HH:MM:SS` UTC. Subject is the leaf CN, or the host when the CN is empty. A failed host prints `fail host:port error`. `-v` prints the leaf serial (hex) and DNS subjectAltNames. Exit 0 when every host yielded a certificate, 1 when any failed, 2 on bad usage.
+## Collection and archive
 
-Enabled ports in the live conf are implicit TLS, plus `rt-tracker.medadeptcloud.com:80`. No STARTTLS ports.
+Nonblocking `IO::Socket::IP` and `IO::Socket::SSL`, `SSL_VERIFY_NONE`, SNI from `-S`/`-s` or the host, one alarmed `getaddrinfo` between waits, `CORE::select`. Defaults are 32 in flight, 12s host budget, 3s lookup. Environment: `TLS_PL_INFLIGHT`, `TLS_PL_BUDGET`, `TLS_PL_LOOKUP`, `TLS_PL_ROOT`.
 
-## showcert
+Archive root is `$TLS_PL_ROOT` or `~/var/tls-pl`. PEM files are `$root/certs/YYYY/<sha1>-<label>`, mode 0600, left in place when the path exists. `expiry.tsv` is rewritten from the hosts this run finished, and only when index writing is on. Showcert sets that off. A sweep does not write `seen/`.
 
-Invoked as `showcert` (symlink to this program), `certs` is a one-host change check. `-s` is the SNI name. `certs -s` stays the config section. `certs -S` sets SNI for a table run or a sweep.
+The live conf's enabled ports are implicit TLS, plus `rt-tracker.medadeptcloud.com:80`. There is no STARTTLS. Port 80 stays a failed handshake inside the budget.
 
-The snapshot is `$TLS_PL_ROOT/seen/<host>_<port>.txt` (default `~/var/tls-pl/seen/`). Fields are subject, issuer, dates, earliest notAfter, serial, sha256, key size, key type, chain length, and one `san:` line per DNS name. Version and cipher are not compared. A change prints a field diff from Perl. The previous snapshot is kept as `.prev`. Hashed PEMs still go under `certs/YYYY/`. Showcert mode does not rewrite `expiry.tsv`. The sweep does not write `seen/`.
+## Table
 
-`-q` prints only for a new cert, a change, or a failure. `-f` prints the snapshot. `-n` prints the saved snapshot and does not connect. `-o` writes `0.pem`, `1.pem`, … from memory. `-v` is the serial and alias lines.
+Columns are Days, 1st Valid, Last Valid, Subject (Host). Days is whole UTC days until the earliest chain `notAfter`, printed `%4d`. The two dates are the leaf, `YYYY-MM-DD HH:MM:SS` UTC. Subject is the leaf CN, or the host when the CN is empty. A failure prints `fail host:port error` with no indent. Exit 0 when every host returns a certificate, 1 when any fails, 2 on bad usage. A weak algorithm does not change that exit.
 
-Every successful host prints a "Security advice:" block from `certs-rules.json`. `rules_version` and `as_of` stay in that file and are not printed. A category is its own section, worst first, and only when something matched: "Remove ASAP:", "Remove as able soon:", "Good for a bit:", "Good for longer:", and "Good to go:" for NEVER_USE, REMOVE_SHORT_PLAN, FINE_ON_A_CLOCK, FINE_TODAY, and USE_NOW. UNKNOWN and INFO keep those words. Under each section the columns are `(N)egotiated/(A)dvertised -> Best`. N is the negotiated version and cipher. A is the key and signature on each certificate the server sent, once per distinct name. Best is the Good to go stand-in (TLS 1.3, a TLS 1.3 suite of the same width, the matching ML-KEM hybrid group, or ML-DSA-44/65/87). Good for longer and Good to go point Best at the name itself. The advice block and the -v serial and alias lines are indented by the Days column width plus one space, so they start in the 1st Valid column. LibreSSL does not return the server's offered cipher list on this handshake, so offered suites are not classified yet. `--self-test` checks the rule table.
+`-v` prints the leaf serial in hex, then one sorted `alias` line per DNS subjectAltName. Other SAN types are omitted. Those lines, `Security advice:`, and the category headings are indented five spaces, the Days width plus one, so they start in the 1st Valid column. The rows under a category are two spaces further in.
 
-`~/var/cache/certs` belongs to the old `s_client` program, kept as `~/bin/showcert.s_client`. Sourced 20261119.
+## Showcert snapshot
 
-Push target for this repo, when a push is asked for: `origin` = `toddgit@scm0.fdh.bz:fdh/hbe.git`.
+`$TLS_PL_ROOT/seen/<host>_<port>.txt`, or `~/var/tls-pl/seen/` when that variable is unset. Fields, in order: subject, issuer, not_before, not_after, earliest_not_after, earliest_at, serial, sha256, bits, key, chain, then sorted `san:` lines. Version, cipher, and the advice block stay out of the snapshot. Identical text is left on disk. A change renames the old file to `.prev`, writes the new one, and prints a field diff from this program. Do not call `diff`, `cmp`, or `openssl`.
+
+## Security advice
+
+Every successful host prints it, including `showcert -q`. One `Security advice:` line, then each category that matched, worst first:
+
+- `Remove ASAP:` is NEVER_USE
+- `Remove as able soon:` is REMOVE_SHORT_PLAN
+- `Good for a bit:` is FINE_ON_A_CLOCK
+- `Good for longer:` is FINE_TODAY
+- `Good to go:` is USE_NOW
+
+UNKNOWN and INFO keep those words. The JSON keeps the enum names.
+
+Under each heading the columns are `(N)egotiated/(A)dvertised -> Best`. `N` is the negotiated version and cipher. `A` is the key and the signature on each certificate the server sent. The same name is one row. A different size or signature is its own row. `Best` is the Good to go stand-in for anything worse than Good for longer. Good for longer and Good to go point `Best` at the same name. UNKNOWN and INFO use `?`.
+
+The stand-ins are the `use_now` object in `certs-rules.json`: TLS 1.3; `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`; `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`; `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`. Cipher choice follows ChaCha, else AES-128, else the AES-256 suite. Group choice follows P-256, else P-384 or P-521, else the X25519 hybrid. Key and signature choice follows ML-DSA-44 for Ed25519 and ECDSA P-256-class, ML-DSA-87 for ECDSA P-521, Ed448, and RSA 4096 and up, and ML-DSA-65 otherwise.
+
+`rules_version` and `as_of` stay in the JSON and are not printed. Print `rules N as_of DATE` again only when a change needs to name the rule set. Bump `rules_version` when the table changes. `as_of` is the policy date, not the day of the scan. It is `2026-12-03`. The public-key clock in the rules is `2030-12-31`.
+
+A self-signed certificate (subject equals issuer) signed with MD5 or SHA-1 is INFO, not Remove ASAP. A SHA-256 self-signed root stays Good for a bit.
+
+Cipher rules are first match, in file order. That order is load-bearing: NEVER tokens, then the three exact TLS 1.3 names, then `TLS_AES_128_CCM_SHA256`, then REMOVE (implicit CBC and static RSA), then ECDHE or DHE with an AEAD, else UNKNOWN. `DHE` is a substring of `ECDHE`. `3DES` and `DES-CBC3` must not match single DES. A TLS 1.3 suite must match Good to go before a SHA or CBC rule. `bits_below` does not fail closed when the name matches and the size is large enough, so RSA-2048 falls through to Good for a bit.
+
+On this LibreSSL one handshake does not reveal the server's offered cipher list. `get_ciphers` is the client list. `get_shared_ciphers` is empty. `get_sigalgs` is not there. Do not label the client list as advertised. The negotiated group is not collected. Do not add an offered-suite, offered-version, or offered-group probe unless asked.
+
+## Proof
+
+`perl certs --self-test` runs before option parsing and must pass. A live run sets `TLS_PL_ROOT` to a temp directory so it does not rewrite `~/var/tls-pl`.
+
+## Leave alone until asked
+
+STARTTLS. `http_proxy` and HTTP CONNECT. `cert_problems` and fingerprint pins. A handshake transcript. Change reports inside a config sweep. Numbered cache history beyond one `.prev`. A Makefile install. Certificate lifetime, missing-intermediate, and hostname findings. A non-zero exit for Remove ASAP.
