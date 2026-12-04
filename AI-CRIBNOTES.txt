@@ -65,3 +65,7 @@ On this LibreSSL one handshake does not reveal the server's offered cipher list.
 ## Leave alone until asked
 
 STARTTLS. `http_proxy` and HTTP CONNECT. `cert_problems` and fingerprint pins. A handshake transcript. Change reports inside a config sweep. Numbered cache history beyond one `.prev`. A Makefile install. Certificate lifetime, missing-intermediate, and hostname findings. A non-zero exit for Remove ASAP.
+
+## Handbook ingest
+
+sourced 20261029. Read agent-core through the index date 2026-10-29 on 2026-12-04. No earlier session state. The pointer is `AGENTS.md` (local clone `/home/todd/git/sw/agent-core`). Session state is `.agent/session-state.md`. The push half of the commit rule does not apply.
