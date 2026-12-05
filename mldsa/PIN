@@ -1,0 +1,10 @@
+draft: draft-ietf-tls-mldsa-06
+revision: 06
+checked: 2026-12-05
+url: https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/
+iesg: RFC Ed Queue
+rfc_editor: blocked: Stream Hold (IAB appeal, 2026-11-24)
+sign: FIPS 204 ML-DSA.Sign over RFC 9846 section 4.5.2, FIPS context empty
+schemes: 0x0904 ML-DSA-44 2.16.840.1.101.3.4.3.17, 0x0905 ML-DSA-65 2.16.840.1.101.3.4.3.18, 0x0906 ML-DSA-87 2.16.840.1.101.3.4.3.19
+code: tls-mldsa.c signs and verifies that message with the libcrypto primitive
+absent: X.509 AlgorithmIdentifier, libssl signature_algorithms, httpd

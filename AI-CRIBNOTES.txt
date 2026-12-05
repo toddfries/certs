@@ -69,3 +69,7 @@ STARTTLS. `http_proxy` and HTTP CONNECT. `cert_problems` and fingerprint pins. A
 ## Handbook ingest
 
 sourced 20261029. Read agent-core through the index date 2026-10-29 on 2026-12-04. No earlier session state. The pointer is `AGENTS.md` (local clone `/home/todd/git/sw/agent-core`). Session state is `.agent/session-state.md`. The push half of the commit rule does not apply.
+
+## draft-ietf-tls-mldsa
+
+sourced 20261205. FIPS 204 and RFC 9881 are published. The TLS signature-scheme text is `draft-ietf-tls-mldsa-06`, pinned in `mldsa/PIN`. Code points `0x0904`, `0x0905`, and `0x0906` are assigned. `mldsa/tls-mldsa.c` signs the RFC 9846 section 4.5.2 CertificateVerify content with an empty FIPS 204 context, using the static libcrypto primitive. `mldsa/check-draft.sh` compares the pin with the datatracker. libssl does not advertise the schemes, so httpd cannot serve an ML-DSA certificate. A key name containing ML-DSA must be matched before the DSA rule.

@@ -288,16 +288,30 @@ sub cert_record {
 	};
 }
 
+# RFC 9881 AlgorithmIdentifiers. LibreSSL has no names for these yet, so
+# OBJ_obj2txt returns the dotted OID. draft-ietf-tls-mldsa-06 maps them
+# to mldsa44 (0x0904), mldsa65 (0x0905), and mldsa87 (0x0906).
+sub mldsa_oid_name {
+	my ($name) = @_;
+	return '' unless defined $name;
+	return 'ML-DSA-44' if $name eq '2.16.840.1.101.3.4.3.17';
+	return 'ML-DSA-65' if $name eq '2.16.840.1.101.3.4.3.18';
+	return 'ML-DSA-87' if $name eq '2.16.840.1.101.3.4.3.19';
+	return $name;
+}
+
 sub sig_alg {
 	my ($cert) = @_;
 	my $obj = Net::SSLeay::P_X509_get_signature_alg($cert) or return '';
-	return Net::SSLeay::OBJ_obj2txt($obj) // '';
+	return mldsa_oid_name(Net::SSLeay::OBJ_obj2txt($obj) // '');
 }
 
 sub key_name {
 	my ($bits, $sn) = @_;
 	$sn = '' unless defined $sn;
 	$bits = 0 unless defined $bits && $bits =~ /^\d+\z/;
+	# "ML-DSA" contains "DSA". Match the lattice names before the DSA rule.
+	return $sn if $sn =~ /ML-?DSA|SLH-?DSA/i;
 	return 'DSA' . ($bits ? "-$bits" : '') if $sn =~ /dsa/i;
 	return 'Ed25519' if $sn =~ /ed25519/i;
 	return 'Ed448' if $sn =~ /ed448/i;
@@ -1225,11 +1239,26 @@ sub audit_self_test {
 		print "FAIL rules banner still printed:\n$buf\n";
 		$fail++;
 	}
+	my @names = (
+		[key_name(0, 'ML-DSA-87'), 'ML-DSA-87'],
+		[key_name(0, 'id-ml-dsa-44'), 'id-ml-dsa-44'],
+		[key_name(2048, 'DSA'), 'DSA-2048'],
+		[mldsa_oid_name('2.16.840.1.101.3.4.3.17'), 'ML-DSA-44'],
+		[mldsa_oid_name('2.16.840.1.101.3.4.3.18'), 'ML-DSA-65'],
+		[mldsa_oid_name('2.16.840.1.101.3.4.3.19'), 'ML-DSA-87'],
+		[classify_alg('cert_sig', mldsa_oid_name('2.16.840.1.101.3.4.3.19'), 0)->{category}, 'USE_NOW'],
+		[classify_alg('cert_key', 'ML-DSA-87', 0)->{category}, 'USE_NOW'],
+	);
+	for my $row (@names) {
+		next if $row->[0] eq $row->[1];
+		printf "FAIL name map got %s want %s\n", $row->[0], $row->[1];
+		$fail++;
+	}
 	if ($fail) {
 		printf "%d audit checks failed\n", $fail;
 		exit 1;
 	}
-	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 8;
+	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 8 + scalar(@names);
 	return;
 }
 
