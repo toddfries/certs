@@ -268,6 +268,8 @@ sub cert_record {
 		}
 	}
 	my ($bits, $sn) = key_fact($leaf);
+	my $pubkey = pubkey_alg($leaf);
+	$pubkey = $sn if $pubkey eq '';
 	return {
 		not_before         => asn1_iso($leaf, 'before'),
 		not_after          => asn1_iso($leaf, 'after'),
@@ -276,6 +278,9 @@ sub cert_record {
 		sha256             => $fp,
 		bits               => $bits,
 		key                => $sn,
+		pubkey             => $pubkey,
+		sig                => sig_alg($leaf),
+		ext                => [x509_ext_lines($leaf)],
 		version            => tls_version_label(eval { $ssl->get_sslversion } // ''),
 		cipher             => eval { $ssl->get_cipher } // '',
 		subject            => name_oneline($leaf, 'subject'),
@@ -304,6 +309,53 @@ sub sig_alg {
 	my ($cert) = @_;
 	my $obj = Net::SSLeay::P_X509_get_signature_alg($cert) or return '';
 	return mldsa_oid_name(Net::SSLeay::OBJ_obj2txt($obj) // '');
+}
+
+sub pubkey_alg {
+	my ($cert) = @_;
+	my $obj = Net::SSLeay::P_X509_get_pubkey_alg($cert) or return '';
+	return mldsa_oid_name(Net::SSLeay::OBJ_obj2txt($obj) // '');
+}
+
+# LibreSSL prints some extension values across several lines. -v wants one.
+sub one_line {
+	my ($s) = @_;
+	return '' unless defined $s;
+	$s =~ s/\s+/ /g;
+	$s =~ s/\A //;
+	$s =~ s/ \z//;
+	return $s;
+}
+
+sub ext_title {
+	my ($ex) = @_;
+	my $obj = Net::SSLeay::X509_EXTENSION_get_object($ex) or return '';
+	my $nid = Net::SSLeay::OBJ_obj2nid($obj) // 0;
+	my $name = '';
+	if ($nid) {
+		$name = Net::SSLeay::OBJ_nid2ln($nid) // '';
+		$name = '' if $name eq 'UNDEF';
+	}
+	$name = Net::SSLeay::OBJ_obj2txt($obj) // '' if $name eq '';
+	$name =~ s/\AX509v3\s+//;
+	return $name;
+}
+
+sub x509_ext_lines {
+	my ($cert) = @_;
+	my $n = eval { Net::SSLeay::X509_get_ext_count($cert) };
+	return () unless defined $n && $n =~ /^\d+\z/ && $n > 0;
+	my @lines;
+	for my $i (0 .. $n - 1) {
+		my $ex = Net::SSLeay::X509_get_ext($cert, $i) or next;
+		my $title = ext_title($ex);
+		next if $title eq '';
+		my $crit = Net::SSLeay::X509_EXTENSION_get_critical($ex) ? 'critical' : '';
+		my $printed = eval { Net::SSLeay::X509V3_EXT_print($ex, 0, 0) };
+		my $val = one_line($printed);
+		push @lines, join(' ', grep { $_ ne '' } ($title, $crit, $val));
+	}
+	return @lines;
 }
 
 sub key_name {
@@ -1219,7 +1271,19 @@ sub audit_self_test {
 			{ area => 'cert_key', kind => 'advertised', name => 'RSA-2048' },
 		],
 	});
-	print_verbose({ serial => 'abc', dns => ['example.com'] });
+	print_verbose({
+		serial  => 'abc',
+		sig     => 'sha256WithRSAEncryption',
+		issuer  => '/CN=issuer.example',
+		subject => '/CN=example.com',
+		pubkey  => 'rsaEncryption',
+		bits    => 2048,
+		dns     => ['example.com'],
+		ext     => [
+			'Key Usage critical Digital Signature, Certificate Sign',
+			'Basic Constraints CA:FALSE',
+		],
+	});
 	select $prev;
 	close $out;
 	for my $line (split /\n/, $buf) {
@@ -1239,6 +1303,20 @@ sub audit_self_test {
 		print "FAIL rules banner still printed:\n$buf\n";
 		$fail++;
 	}
+	my $verbose_want = join "\n",
+		"${pad}SerialNumber abc",
+		"${pad}Signature Algorithm sha256WithRSAEncryption",
+		"${pad}Issuer /CN=issuer.example",
+		"${pad}Subject /CN=example.com",
+		"${pad}Public Key Algorithm rsaEncryption 2048 bit",
+		"${pad}x509v3 Key Usage critical Digital Signature, Certificate Sign",
+		"${pad}x509v3 Basic Constraints CA:FALSE",
+		"${pad}alias example.com";
+	if (index($buf, $verbose_want) < 0) {
+		print "FAIL verbose lines:\n$buf\n";
+		$fail++;
+	}
+	$fail += verbose_ext_fails();
 	my @names = (
 		[key_name(0, 'ML-DSA-87'), 'ML-DSA-87'],
 		[key_name(0, 'id-ml-dsa-44'), 'id-ml-dsa-44'],
@@ -1258,7 +1336,7 @@ sub audit_self_test {
 		printf "%d audit checks failed\n", $fail;
 		exit 1;
 	}
-	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 8 + scalar(@names);
+	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 10 + scalar(@names);
 	return;
 }
 
@@ -1266,10 +1344,143 @@ sub print_verbose {
 	my ($rec) = @_;
 	my $pad = detail_pad();
 	printf "%sSerialNumber %s\n", $pad, $rec->{serial} // '';
+	printf "%sSignature Algorithm %s\n", $pad, $rec->{sig} // '';
+	printf "%sIssuer %s\n", $pad, $rec->{issuer} // '';
+	printf "%sSubject %s\n", $pad, $rec->{subject} // '';
+	my $algo = $rec->{pubkey};
+	$algo = $rec->{key} // '' if !defined $algo || $algo eq '';
+	my $bits = $rec->{bits};
+	if (defined $bits && $bits =~ /^\d+\z/ && $bits > 0) {
+		printf "%sPublic Key Algorithm %s %d bit\n", $pad, $algo, $bits;
+	} else {
+		printf "%sPublic Key Algorithm %s\n", $pad, $algo;
+	}
+	foreach my $ext (@{ $rec->{ext} // [] }) {
+		next unless defined $ext && $ext ne '';
+		printf "%sx509v3 %s\n", $pad, $ext;
+	}
 	foreach my $alias (sort @{ $rec->{dns} // [] }) {
 		printf "%salias %s\n", $pad, $alias;
 	}
 	return;
+}
+
+# One real certificate, so the extension lines are LibreSSL's text, flattened.
+sub verbose_ext_fails {
+	my $fail = 0;
+	my $dir = "/tmp/certs-verbose-$$";
+	if (!mkdir $dir) {
+		print "FAIL verbose fixture: $!\n";
+		return 1;
+	}
+	my $cleanup = sub {
+		unlink "$dir/ext.cnf", "$dir/key.pem", "$dir/cert.pem";
+		rmdir $dir;
+	};
+	my $cnf = "$dir/ext.cnf";
+	open my $fh, '>', $cnf or do {
+		print "FAIL verbose fixture: $!\n";
+		$cleanup->();
+		return 1;
+	};
+	print $fh <<'EOF';
+[req]
+distinguished_name = dn
+x509_extensions = v3
+prompt = no
+[dn]
+C = US
+O = Example Org
+CN = example.com
+[v3]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign,digitalSignature
+extendedKeyUsage = serverAuth,clientAuth
+subjectAltName = DNS:www.example.com,DNS:example.com
+crlDistributionPoints = URI:http://example.com/crl.pem
+EOF
+	close $fh;
+	open my $olderr, '>&', \*STDERR or die "cannot save stderr: $!";
+	open STDERR, '>', '/dev/null' or die "cannot quiet stderr: $!";
+	my $rc = system('openssl', 'req', '-x509', '-newkey', 'rsa:2048',
+		'-keyout', "$dir/key.pem", '-out', "$dir/cert.pem",
+		'-days', '1', '-nodes', '-config', $cnf, '-extensions', 'v3');
+	open STDERR, '>&', $olderr or die "cannot restore stderr: $!";
+	close $olderr;
+	if ($rc != 0) {
+		print "FAIL verbose fixture: openssl req\n";
+		$cleanup->();
+		return 1;
+	}
+	open my $in, '<', "$dir/cert.pem" or do {
+		print "FAIL verbose fixture: $!\n";
+		$cleanup->();
+		return 1;
+	};
+	my $pem = do { local $/; <$in> };
+	close $in;
+	my $bio = Net::SSLeay::BIO_new(Net::SSLeay::BIO_s_mem());
+	Net::SSLeay::BIO_write($bio, $pem) if $bio;
+	my $cert = $bio ? Net::SSLeay::PEM_read_bio_X509($bio) : undef;
+	Net::SSLeay::BIO_free($bio) if $bio;
+	if (!$cert) {
+		print "FAIL verbose fixture: no certificate\n";
+		$cleanup->();
+		return 1;
+	}
+	my ($bits, $sn) = key_fact($cert);
+	my @ext = x509_ext_lines($cert);
+	my $buf = '';
+	open my $out, '>', \$buf or die "cannot capture verbose output: $!";
+	my $prev = select $out;
+	print_verbose({
+		serial  => serial_hex($cert),
+		sig     => sig_alg($cert),
+		issuer  => name_oneline($cert, 'issuer'),
+		subject => name_oneline($cert, 'subject'),
+		pubkey  => pubkey_alg($cert) || $sn,
+		bits    => $bits,
+		key     => $sn,
+		ext     => \@ext,
+		dns     => [dns_names($cert)],
+	});
+	select $prev;
+	close $out;
+	Net::SSLeay::X509_free($cert);
+	$cleanup->();
+	my $pad = detail_pad();
+	my @lines = split /\n/, $buf;
+	for my $line (@lines) {
+		next if index($line, $pad) == 0 && $line !~ /\n/;
+		print "FAIL verbose ext indent: [$line]\n";
+		$fail++;
+		last;
+	}
+	my $text = join("\n", @lines);
+	my @want = (
+		qr/Signature Algorithm sha256WithRSAEncryption/,
+		qr/Public Key Algorithm rsaEncryption 2048 bit/,
+		qr/x509v3 Basic Constraints critical CA:TRUE, pathlen:0/,
+		qr/x509v3 Key Usage critical Digital Signature, Certificate Sign, CRL Sign/,
+		qr/x509v3 Extended Key Usage TLS Web Server Authentication, TLS Web Client Authentication/,
+		qr/x509v3 CRL Distribution Points Full Name: URI:http:\/\/example\.com\/crl\.pem/,
+		qr/alias example\.com\n\Q$pad\Ealias www\.example\.com/,
+	);
+	for my $re (@want) {
+		next if $text =~ $re;
+		print "FAIL verbose ext missing $re\n$text\n";
+		$fail++;
+	}
+	if ($text =~ /x509v3 Extended Key Usage critical/) {
+		print "FAIL verbose ext marked Extended Key Usage critical\n$text\n";
+		$fail++;
+	}
+	my $n = () = $text =~ /x509v3 /g;
+	if ($n != @ext || $n < 5) {
+		printf "FAIL verbose ext count printed %d stored %d\n%s\n", $n, scalar(@ext), $text;
+		$fail++;
+	}
+	return $fail ? 1 : 0;
 }
 
 sub report_show {

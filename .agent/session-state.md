@@ -11,3 +11,7 @@ Installed the agent-core pointer. Local clone path is `/home/todd/git/sw/agent-c
 ## 2026-12-05
 
 Pinned draft-ietf-tls-mldsa-06. `mldsa/tls-mldsa.c` round-trips ML-DSA-44, ML-DSA-65, and ML-DSA-87 over the RFC 9846 CertificateVerify content. `perl certs --self-test` prints `audit checks 61`. `mldsa/check-draft.sh` reports the pin still current. No change to `/usr/src` and no install into the running libssl.
+
+## 2026-12-07
+
+An unknown client signature scheme is skipped. A certificate slot is skipped only when another certificate can finish the handshake. CertificateVerify with an unimplemented scheme fails the client. Full ML-DSA support stays in `future-todo.md`: server first (RFC 9881 key, empty FIPS context, slot used only for 0x0904/05/06, else ECC then RSA), then the LibreSSL client. Do not install it. `-v` prints signature algorithm, issuer, subject, public key algorithm and size, and one line per X.509v3 extension. `perl certs --self-test` prints `audit checks 63`.

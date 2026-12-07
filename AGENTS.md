@@ -4,7 +4,7 @@ This repo follows **agent-core**, the shared base rules for any bot, agent or co
 Read them first: `gotd-scm0:fdh/agent-core` (local clone: `/home/todd/git/sw/agent-core`), starting with `index.md`, then `load-protocol.md`.
 Repo-specific rules below override nothing in agent-core except where agent-core says local rules decide.
 
-Project crib: `AI-CRIBNOTES.txt`. Read it before changing `certs`. Session state: `.agent/session-state.md`. Failure log: `.agent/failure-log.md`. Deferred work is the crib section "Leave alone until asked".
+Project crib: `AI-CRIBNOTES.txt`. Read it before changing `certs`. Session state: `.agent/session-state.md`. Failure log: `.agent/failure-log.md`. Deferred work is the crib section "Leave alone until asked" and `future-todo.md`.
 
 ## Local rules
 

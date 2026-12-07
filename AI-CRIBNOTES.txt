@@ -28,7 +28,7 @@ The live conf's enabled ports are implicit TLS, plus `rt-tracker.medadeptcloud.c
 
 Columns are Days, 1st Valid, Last Valid, Subject (Host). Days is whole UTC days until the earliest chain `notAfter`, printed `%4d`. The two dates are the leaf, `YYYY-MM-DD HH:MM:SS` UTC. Subject is the leaf CN, or the host when the CN is empty. A failure prints `fail host:port error` with no indent. Exit 0 when every host returns a certificate, 1 when any fails, 2 on bad usage. A weak algorithm does not change that exit.
 
-`-v` prints the leaf serial in hex, then one sorted `alias` line per DNS subjectAltName. Other SAN types are omitted. Those lines, `Security advice:`, and the category headings are indented five spaces, the Days width plus one, so they start in the 1st Valid column. The rows under a category are two spaces further in.
+`-v` prints the leaf serial in hex, then the signature algorithm, issuer, subject, and public key algorithm with its bit count (`Public Key Algorithm <algo> <count> bit`). Each extension follows on one `x509v3` line: the name, the word `critical` when it is critical, then the value. Line breaks inside a value become spaces. Key Usage uses the long names, including `Certificate Sign`. DNS subjectAltNames still print as sorted `alias` lines after the extensions. Other SAN types appear only inside the subjectAltName extension line. Those lines, `Security advice:`, and the category headings are indented five spaces, the Days width plus one, so they start in the 1st Valid column. The rows under a category are two spaces further in.
 
 ## Showcert snapshot
 
@@ -72,4 +72,4 @@ sourced 20261029. Read agent-core through the index date 2026-10-29 on 2026-12-0
 
 ## draft-ietf-tls-mldsa
 
-sourced 20261205. FIPS 204 and RFC 9881 are published. The TLS signature-scheme text is `draft-ietf-tls-mldsa-06`, pinned in `mldsa/PIN`. Code points `0x0904`, `0x0905`, and `0x0906` are assigned. `mldsa/tls-mldsa.c` signs the RFC 9846 section 4.5.2 CertificateVerify content with an empty FIPS 204 context, using the static libcrypto primitive. `mldsa/check-draft.sh` compares the pin with the datatracker. libssl does not advertise the schemes, so httpd cannot serve an ML-DSA certificate. A key name containing ML-DSA must be matched before the DSA rule.
+sourced 20261205. FIPS 204 and RFC 9881 are published. The TLS signature-scheme text is `draft-ietf-tls-mldsa-06`, pinned in `mldsa/PIN`. Code points `0x0904`, `0x0905`, and `0x0906` are assigned. `mldsa/tls-mldsa.c` signs the RFC 9846 section 4.5.2 CertificateVerify content with an empty FIPS 204 context, using the static libcrypto primitive. `mldsa/check-draft.sh` compares the pin with the datatracker. libssl does not advertise the schemes, so httpd cannot serve an ML-DSA certificate. Server-then-client support in libssl is `future-todo.md`. Do not install it. A key name containing ML-DSA must be matched before the DSA rule.
