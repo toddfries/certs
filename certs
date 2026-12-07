@@ -341,6 +341,53 @@ sub ext_title {
 	return $name;
 }
 
+sub sct_ext {
+	my ($ex) = @_;
+	my $obj = Net::SSLeay::X509_EXTENSION_get_object($ex) or return 0;
+	my $nid = Net::SSLeay::OBJ_obj2nid($obj) // 0;
+	return 0 unless $nid;
+	my $sn = Net::SSLeay::OBJ_nid2sn($nid) // '';
+	return $sn eq 'ct_precert_scts' || $sn eq 'ct_cert_scts';
+}
+
+# LibreSSL wraps each SCT as "Name   : value" and breaks hex every 16 bytes.
+# One line per field. A continuation is joined onto the value in progress.
+sub sct_field_lines {
+	my ($printed) = @_;
+	return () unless defined $printed && $printed ne '';
+	my @out;
+	my ($var, $val);
+	my $flush = sub {
+		return unless defined $var && $var ne '';
+		$val = '' unless defined $val;
+		$val =~ s/\A //;
+		$val =~ s/ \z//;
+		push @out, "X509v3 SCT $var: $val";
+		$var = undef;
+		$val = undef;
+	};
+	for my $line (split /\n/, $printed) {
+		if ($line =~ /^\s*([A-Za-z][A-Za-z ]*?)\s*: (.*?)\s*$/) {
+			$flush->();
+			$var = $1;
+			$val = $2;
+			next;
+		}
+		next unless defined $var;
+		my $more = $line;
+		$more =~ s/^\s+//;
+		$more =~ s/\s+\z//;
+		next if $more eq '';
+		if (!defined $val || $val eq '' || $val =~ /:\z/) {
+			$val .= $more;
+		} else {
+			$val .= ' ' . $more;
+		}
+	}
+	$flush->();
+	return @out;
+}
+
 sub x509_ext_lines {
 	my ($cert) = @_;
 	my $n = eval { Net::SSLeay::X509_get_ext_count($cert) };
@@ -348,10 +395,17 @@ sub x509_ext_lines {
 	my @lines;
 	for my $i (0 .. $n - 1) {
 		my $ex = Net::SSLeay::X509_get_ext($cert, $i) or next;
+		my $printed = eval { Net::SSLeay::X509V3_EXT_print($ex, 0, 0) };
+		if (sct_ext($ex)) {
+			my @sct = sct_field_lines($printed);
+			if (@sct) {
+				push @lines, @sct;
+				next;
+			}
+		}
 		my $title = ext_title($ex);
 		next if $title eq '';
 		my $crit = Net::SSLeay::X509_EXTENSION_get_critical($ex) ? 'critical' : '';
-		my $printed = eval { Net::SSLeay::X509V3_EXT_print($ex, 0, 0) };
 		my $val = one_line($printed);
 		push @lines, join(' ', grep { $_ ne '' } ($title, $crit, $val));
 	}
@@ -1357,7 +1411,11 @@ sub print_verbose {
 	}
 	foreach my $ext (@{ $rec->{ext} // [] }) {
 		next unless defined $ext && $ext ne '';
-		printf "%sx509v3 %s\n", $pad, $ext;
+		if ($ext =~ /\AX509v3 SCT /) {
+			printf "%s%s\n", $pad, $ext;
+		} else {
+			printf "%sx509v3 %s\n", $pad, $ext;
+		}
 	}
 	foreach my $alias (sort @{ $rec->{dns} // [] }) {
 		printf "%salias %s\n", $pad, $alias;
@@ -1399,6 +1457,7 @@ extendedKeyUsage = serverAuth,clientAuth
 subjectAltName = DNS:www.example.com,DNS:example.com
 crlDistributionPoints = URI:http://example.com/crl.pem
 EOF
+	print $fh "ct_precert_scts = ASN1:FORMAT:HEX,OCTETSTRING:" . sct_list_hex() . "\n";
 	close $fh;
 	open my $olderr, '>&', \*STDERR or die "cannot save stderr: $!";
 	open STDERR, '>', '/dev/null' or die "cannot quiet stderr: $!";
@@ -1465,6 +1524,13 @@ EOF
 		qr/x509v3 Extended Key Usage TLS Web Server Authentication, TLS Web Client Authentication/,
 		qr/x509v3 CRL Distribution Points Full Name: URI:http:\/\/example\.com\/crl\.pem/,
 		qr/alias example\.com\n\Q$pad\Ealias www\.example\.com/,
+		qr/X509v3 SCT Version: v1 \(0x0\)/,
+		qr/X509v3 SCT Log ID: ${\join(':', ('11') x 16)}:${\join(':', ('22') x 16)}/,
+		qr/X509v3 SCT Timestamp: Jan  1 00:00:00 1970 GMT/,
+		qr/X509v3 SCT Extensions: none/,
+		qr/X509v3 SCT Signature: ecdsa-with-SHA256 AB:CD/,
+		qr/X509v3 SCT Log ID: ${\join(':', ('33') x 16)}:${\join(':', ('44') x 16)}/,
+		qr/X509v3 SCT Timestamp: Jan  1 00:00:01 1970 GMT/,
 	);
 	for my $re (@want) {
 		next if $text =~ $re;
@@ -1475,12 +1541,30 @@ EOF
 		print "FAIL verbose ext marked Extended Key Usage critical\n$text\n";
 		$fail++;
 	}
-	my $n = () = $text =~ /x509v3 /g;
+	my $n = () = $text =~ /x509v3 /ig;
 	if ($n != @ext || $n < 5) {
 		printf "FAIL verbose ext count printed %d stored %d\n%s\n", $n, scalar(@ext), $text;
 		$fail++;
 	}
+	my $sct_n = () = $text =~ /X509v3 SCT Version:/g;
+	if ($sct_n != 2 || $text =~ /CT Precertificate SCTs/) {
+		print "FAIL verbose SCT lines:\n$text\n";
+		$fail++;
+	}
 	return $fail ? 1 : 0;
+}
+
+# Two v1 SCTs. Log ids are 32 bytes so LibreSSL wraps the hex. Timestamps
+# are 0 ms and 1000 ms.
+sub sct_list_hex {
+	my $sct = sub {
+		my ($log, $ts) = @_;
+		my $body = '00' . $log . $ts . '000004030002ABCD';
+		return sprintf('%04X%s', length($body) / 2, $body);
+	};
+	my $list = $sct->(('11' x 16) . ('22' x 16), '0000000000000000')
+		. $sct->(('33' x 16) . ('44' x 16), '00000000000003E8');
+	return sprintf('%04X%s', length($list) / 2, $list);
 }
 
 sub report_show {
