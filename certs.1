@@ -1,0 +1,365 @@
+.\" Copyright (c) 2026 Todd T. Fries <todd@fries.net>
+.\"
+.\" Permission to use, copy, modify, and distribute this software for any
+.\" purpose with or without fee is hereby granted, provided that the above
+.\" copyright notice and this permission notice appear in all copies.
+.\"
+.\" THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+.\" WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+.\" MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+.\" ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+.\" WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+.\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+.\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+.Dd December 7, 2026
+.Dt CERTS 1
+.Os
+.Sh NAME
+.Nm certs ,
+.Nm showcert
+.Nd report TLS certificate lifetime and algorithm advice
+.Sh SYNOPSIS
+.Nm certs
+.Op Fl v
+.Op Fl S Ar sni
+.Op Fl c Ar conf
+.Op Fl s Ar sections
+.Op Fl r Ar regex
+.Nm certs
+.Op Fl v
+.Op Fl S Ar sni
+.Ar host:port ...
+.Nm certs
+.Op Fl v
+.Op Fl S Ar sni
+.Ar host port ...
+.Nm showcert
+.Op Fl fnovq
+.Op Fl s Ar sni
+.Ar host:port
+.Nm
+.Fl -self-test
+.Sh DESCRIPTION
+The basename of the program selects the mode.
+.Nm
+reads certificates from a config sweep or from hosts named
+on the command line and prints expiry and algorithm advice.
+.Nm showcert
+checks one host against a saved snapshot.
+.Pp
+The peer certificate is accepted without trust-anchor or hostname checks.
+The connection is implicit TLS on the given port.
+The port is required.
+An address may be
+.Ar host:port ,
+.Ar host port ,
+or
+.Ar [ipv6]:port .
+Server Name Indication defaults to the host name.
+.Pp
+With no host arguments,
+.Nm
+reads
+.Ar conf .
+Keys whose value is greater than zero are scanned.
+A key that is not a host and port is skipped.
+The same host and port is scanned once.
+A named section that is missing is reported on standard error and skipped.
+Host arguments are scanned directly.
+If
+.Fl c ,
+.Fl s ,
+or
+.Fl r
+is also present,
+.Nm
+warns that those options are skipped.
+.Pp
+Several hosts share one
+.Xr select 2 .
+At most one name lookup runs between waits.
+.Pp
+.Nm
+options:
+.Bl -tag -width "-S sni"
+.It Fl c Ar conf
+Config file.
+The default is
+.Pa ~/.config/certs/conf .
+.It Fl r Ar regex
+Scan only config keys that match
+.Ar regex .
+.It Fl s Ar sections
+Comma-separated config sections.
+The default section is
+.Cm check .
+.It Fl S Ar sni
+Server Name Indication for every host in this run.
+.It Fl v
+Print the leaf certificate fields described under
+.Sx Verbose output .
+.It Fl -self-test
+Run the built-in checks and exit.
+This argument is recognized before the options above.
+.El
+.Pp
+.Nm showcert
+options:
+.Bl -tag -width "-s sni"
+.It Fl f
+Print the saved snapshot text.
+On a change, the field diff is printed first.
+.It Fl n
+Print the saved snapshot and exit.
+No connection is made.
+.It Fl o
+Write the certificates the server sent as
+.Pa 0.pem ,
+.Pa 1.pem ,
+and so on, in the current directory.
+.Pa 0.pem
+is the leaf.
+.It Fl q
+Suppress the
+.Dq \&No change
+line.
+A new certificate, a change, a failure, and the security advice
+are still printed.
+.It Fl s Ar sni
+Server Name Indication for this host.
+.It Fl v
+Print the leaf certificate fields described under
+.Sx Verbose output .
+.El
+.Sh CONFIGURATION
+The config is INI-style.
+A section name is the argument of
+.Fl s .
+Each key is
+.Ar host:port
+or
+.Ar [ipv6]:port .
+A value greater than zero selects that endpoint:
+.Bd -literal -offset indent
+[check]
+www.example.com:443 = 1
+old.example.com:443 = 0
+.Ed
+.Sh TABLE
+.Nm
+prints one table.
+Columns are days remaining, the leaf
+.Dq 1st Valid
+date, the leaf
+.Dq Last Valid
+date, the subject, and the host.
+Days are whole UTC days until the earliest
+.Dv notAfter
+in the chain, or 0 when that date is missing.
+An expired certificate is negative.
+Dates are
+.Ql YYYY-MM-DD HH:MM:SS
+in UTC.
+The subject is the leaf common name, or the host when that name is empty.
+Rows are soonest expiry first.
+A failure is a line after the table:
+.Dl fail host:port reason
+.Sh VERBOSE OUTPUT
+.Fl v
+prints the leaf under its table row, or after the
+.Nm showcert
+status line.
+Lines are indented to the date column.
+The serial is lowercase hexadecimal with leading zeros removed.
+Issuer and subject are slash-separated names.
+Then:
+.Bl -tag -width "Public Key Algorithm"
+.It SerialNumber
+Leaf serial.
+.It Signature Algorithm
+Signature algorithm of the leaf.
+.It Issuer
+Slash-separated issuer.
+.It Subject
+Slash-separated subject.
+.It Public Key Algorithm
+Algorithm name and bit count, as
+.Ql Public Key Algorithm algo count bit .
+The bit count is omitted when it is unknown.
+.It x509v3
+One line per extension: the name, the word
+.Cm critical
+when the extension is critical, then the value.
+Line breaks inside a value become spaces.
+.It X509v3 SCT
+One line per Signed Certificate Timestamp field, as
+.Ql X509v3 SCT name: value .
+A hex dump that was wrapped is joined onto that value.
+.It alias
+One line per DNS subject alternative name, sorted.
+Other alternative name types appear only on the subject
+alternative name extension line.
+.El
+.Pp
+Object identifiers for ML-DSA-44, ML-DSA-65, and ML-DSA-87
+are printed under those names.
+.Sh SECURITY ADVICE
+Every successful host prints a security advice block, including
+.Nm showcert
+.Fl q .
+The block is indented with the verbose lines.
+Categories that matched are printed worst first:
+.Bl -tag -width "Remove as able soon:"
+.It Remove ASAP:
+Unusable.
+.It Remove as able soon:
+Plan to remove.
+.It Good for a bit:
+Acceptable until the date recorded in the rules file.
+.It Good for longer:
+Acceptable for longer than that date.
+.It Good to go:
+Preferred.
+.It UNKNOWN
+Printed as that heading.
+.It INFO
+Printed as that heading.
+A self-signed MD5 or SHA-1 signature is reported here.
+.El
+.Pp
+Under each heading the columns are
+.Ql (N)egotiated/(A)dvertised -> Best .
+.Ql N
+is the protocol version and the cipher negotiated by this handshake.
+.Ql A
+is the public-key type and size, and the signature algorithm,
+of each certificate the server sent.
+The same name is one row.
+A different size or signature is its own row.
+.Ql Best
+is the preferred stand-in from the rules file when the name is worse than
+.Dq Good for longer .
+A name that is already
+.Dq Good for longer
+or
+.Dq Good to go
+points at itself.
+.Dv UNKNOWN
+and
+.Dv INFO
+point at
+.Ql ?\& .
+.Pp
+The report is one handshake.
+It records the negotiated version and cipher, plus the keys
+and signatures on the certificates the server sent.
+The server's offered cipher list and the negotiated group are not collected.
+.Pp
+Algorithm categories do not change the exit status.
+.Sh SHOWCERT SNAPSHOT
+.Nm showcert
+stores one text file per host.
+The fields, in order, are subject, issuer,
+.Dv not_before ,
+.Dv not_after ,
+.Dv earliest_not_after ,
+.Dv earliest_at ,
+serial, sha256, bits, key, chain, then sorted
+.Ql san\&:
+lines for DNS names.
+Version, cipher, and the advice block are not stored.
+.Pp
+The first successful look prints
+.Dq New cert
+and the snapshot.
+An identical snapshot prints
+.Dq \&No change
+and leaves the file in place.
+A changed snapshot prints
+.Dq Cert changed ,
+renames the previous file with a
+.Pa .prev
+suffix, writes the new file, and prints a field diff:
+.Bd -literal -offset indent
+serial
+- old
++ new
+.Ed
+.Pp
+The diff is produced by this program.
+A sweep does not write snapshots.
+.Sh ENVIRONMENT
+.Bl -tag -width "TLS_PL_INFLIGHT"
+.It Ev HOME
+Used to find the default config and the default archive root.
+.It Ev TLS_PL_ROOT
+Archive directory.
+The default is
+.Pa ~/var/tls-pl .
+.It Ev TLS_PL_INFLIGHT
+How many connections may be open at once.
+The default is 32.
+.It Ev TLS_PL_BUDGET
+Seconds allowed for one host.
+The default is 12.
+.It Ev TLS_PL_LOOKUP
+Seconds allowed for one name lookup.
+The default is 3.
+.El
+.Sh FILES
+.Bl -tag -width "~/var/tls-pl/certs/YYYY/hash-label"
+.It Pa ~/.config/certs/conf
+Default sweep config.
+.It Pa ~/var/tls-pl/expiry.tsv
+Index rewritten from the hosts a
+.Nm
+run finished.
+.Nm showcert
+does not write this file.
+The mode is 0600.
+.It Pa ~/var/tls-pl/certs/YYYY/hash-label
+Chain text for one host, named by the SHA-1 of that text
+and a label derived from the host and port.
+.Ar YYYY
+is the local calendar year.
+An existing path is left in place.
+The mode is 0600.
+.It Pa ~/var/tls-pl/seen/host_port.txt
+.Nm showcert
+snapshot.
+The previous generation is
+.Pa host_port.txt.prev .
+.It Pa certs-rules.json
+Category rules, in the directory of the program.
+A symlink to the program still loads this file from that directory.
+.El
+.Sh EXIT STATUS
+.Nm
+exits 0 when every host returns a certificate, 1 when any
+host fails, and 2 on bad usage.
+.Nm showcert
+exits 0 on a completed look, 1 when the connection fails or
+.Fl n
+finds no snapshot, and 2 on bad usage.
+.Fl -self-test
+exits 0 when the checks pass and 1 when they fail.
+.Sh EXAMPLES
+Sweep the default section:
+.Dl certs
+.Pp
+Two sections, with certificate fields:
+.Dl certs -v -s check,fdh
+.Pp
+One host, naming the name sent in the handshake:
+.Dl certs -S www.example.com www.example.com:443
+.Pp
+Compare one host with its snapshot, and print the fields:
+.Dl showcert -v www.example.com:443
+.Pp
+Print the snapshot already on disk:
+.Dl showcert -n www.example.com 443
+.Sh SEE ALSO
+.Xr openssl 1 ,
+.Xr select 2
+.Sh AUTHORS
+.An Todd T. Fries Aq Mt todd@fries.net
