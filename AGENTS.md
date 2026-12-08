@@ -8,7 +8,7 @@ Project crib: `AI-CRIBNOTES.txt`. Read it before changing `certs`. Session state
 
 ## Local rules
 
-- `certs` lives in this repo. It is no longer part of `hbe`. There is no git remote. Do not push, and do not push these files to `fdh/hbe.git`. The push half of the agent-core commit rule does not apply.
+- `certs` lives in this repo. It is no longer part of `hbe`. Origin is `toddgit@scm0.fdh.bz:fdh/certs`. Do not push these files to `fdh/hbe.git`.
 - `~/bin/showcert` stays a symlink to `certs`. A shell wrapper would make `$0` `certs`, and `showcert -s` would become the config section. Rules load through `abs_path($0)`. Leave `~/bin/showcert.s_client`. Do not read or write `~/var/cache/certs`.
 - Collector behavior comes from `~/tls-pl-bits.md`. Category policy comes from `~/git/tex/docs/kb/tls-scanner-flagging-spec.md`. Do not invent a new break.
 - Copyright is ISC, the header in `certs`. Append the year on the copyright line when it changes. Do not duplicate a year.

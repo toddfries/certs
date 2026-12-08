@@ -1,6 +1,6 @@
 # AI-CRIBNOTES
 
-Develop `certs` in this repo. It is no longer part of `hbe`. This repo has no git remote. Do not push, and do not push these files to `fdh/hbe.git`.
+Develop `certs` in this repo. It is no longer part of `hbe`. Origin is `toddgit@scm0.fdh.bz:fdh/certs`. Do not push these files to `fdh/hbe.git`.
 
 `~/bin/showcert` is a symlink to `certs`. Keep it a symlink. A shell wrapper would make `$0` `certs`, and `showcert -s` would become the config section. The rules file is found with `abs_path($0)`, so the symlink still loads `certs-rules.json` from this directory. The old openssl program is `~/bin/showcert.s_client`. Leave it. Do not read or write `~/var/cache/certs`.
 
@@ -68,7 +68,7 @@ STARTTLS. `http_proxy` and HTTP CONNECT. `cert_problems` and fingerprint pins. A
 
 ## Handbook ingest
 
-sourced 20261029. Read agent-core through the index date 2026-10-29 on 2026-12-04. No earlier session state. The pointer is `AGENTS.md` (local clone `/home/todd/git/sw/agent-core`). Session state is `.agent/session-state.md`. The push half of the commit rule does not apply.
+sourced 20261029. Read agent-core through the index date 2026-10-29 on 2026-12-04. No earlier session state. The pointer is `AGENTS.md` (local clone `/home/todd/git/sw/agent-core`). Session state is `.agent/session-state.md`. Push origin. Do not push to `fdh/hbe.git`.
 
 ## draft-ietf-tls-mldsa
 
