@@ -15,3 +15,7 @@ Pinned draft-ietf-tls-mldsa-06. `mldsa/tls-mldsa.c` round-trips ML-DSA-44, ML-DS
 ## 2026-12-07
 
 An unknown client signature scheme is skipped. A certificate slot is skipped only when another certificate can finish the handshake. CertificateVerify with an unimplemented scheme fails the client. Full ML-DSA support stays in `future-todo.md`: server first (RFC 9881 key, empty FIPS context, slot used only for 0x0904/05/06, else ECC then RSA), then the LibreSSL client. Do not install it. `-v` prints signature algorithm, issuer, subject, public key algorithm and size, and one line per X.509v3 extension. An SCT list is one `X509v3 SCT <name>: <value>` line per field. `perl certs --self-test` prints `audit checks 63`. The manual is `certs.1`. Origin is `toddgit@scm0.fdh.bz:fdh/certs`. Do not push to `fdh/hbe.git`.
+
+## 2026-12-07 (key exchange group)
+
+`-v` prints `Key Exchange Group <name>` after the `alias` lines, just above the security advice. The group comes from the IO::Socket::SSL message callback (`$ssl->set_msg_callback`), not `Net::SSLeay::set_msg_callback` on the IO::Socket::SSL object, which crashed in testing. TLS 1.3 reads key_share 0x0033 from the last ServerHello. TLS 1.2 reads the named curve from an ECDHE ServerKeyExchange. The group is not a snapshot field and not an advice fact. `perl certs --self-test` prints `audit checks 95` on this Linux host (OpenSSL 3.5). The SCT timestamp check now accepts the milliseconds that OpenSSL prints. Not pushed.

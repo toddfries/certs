@@ -56,7 +56,7 @@ A self-signed certificate (subject equals issuer) signed with MD5 or SHA-1 is IN
 
 Cipher rules are first match, in file order. That order is load-bearing: NEVER tokens, then the three exact TLS 1.3 names, then `TLS_AES_128_CCM_SHA256`, then REMOVE (implicit CBC and static RSA), then ECDHE or DHE with an AEAD, else UNKNOWN. `DHE` is a substring of `ECDHE`. `3DES` and `DES-CBC3` must not match single DES. A TLS 1.3 suite must match Good to go before a SHA or CBC rule. `bits_below` does not fail closed when the name matches and the size is large enough, so RSA-2048 falls through to Good for a bit.
 
-On this LibreSSL one handshake does not reveal the server's offered cipher list. `get_ciphers` is the client list. `get_shared_ciphers` is empty. `get_sigalgs` is not there. Do not label the client list as advertised. The negotiated group is not collected. Do not add an offered-suite, offered-version, or offered-group probe unless asked.
+On this LibreSSL one handshake does not reveal the server's offered cipher list. `get_ciphers` is the client list. `get_shared_ciphers` is empty. `get_sigalgs` is not there. Do not label the client list as advertised. The negotiated group is read from the handshake with the IO::Socket::SSL message callback and printed by `-v` as `Key Exchange Group <name>`. It is not a snapshot field and not a security-advice fact. Do not add an offered-suite, offered-version, or offered-group probe unless asked.
 
 ## Proof
 

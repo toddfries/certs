@@ -199,6 +199,27 @@ A hex dump that was wrapped is joined onto that value.
 One line per DNS subject alternative name, sorted.
 Other alternative name types appear only on the subject
 alternative name extension line.
+.It Key Exchange Group
+The group negotiated by this handshake, after the
+.Cm alias
+lines and just above the security advice, which names the
+negotiated protocol version and cipher.
+TLS 1.3 reads the
+.Cm key_share
+extension of the last ServerHello, so a HelloRetryRequest does
+not decide it.
+TLS 1.2 reads the named curve of an ECDHE ServerKeyExchange.
+Known groups print their name:
+.Cm X25519MLKEM768 ,
+.Cm X25519 ,
+.Cm P-256 (secp256r1) ,
+.Cm P-384 ,
+.Cm X448 ,
+.Cm SecP256r1MLKEM768 .
+Any other group prints as hexadecimal, such as
+.Ql 0x0019 .
+The line is left out when no group is found, as with a TLS 1.2
+static-RSA or DHE suite, or when the message is malformed.
 .El
 .Pp
 Object identifiers for ML-DSA-44, ML-DSA-65, and ML-DSA-87
@@ -253,7 +274,10 @@ point at
 The report is one handshake.
 It records the negotiated version and cipher, plus the keys
 and signatures on the certificates the server sent.
-The server's offered cipher list and the negotiated group are not collected.
+The server's offered cipher list is not collected.
+The negotiated group is printed by
+.Fl v
+only and is not part of the security advice.
 .Pp
 Algorithm categories do not change the exit status.
 .Sh SHOWCERT SNAPSHOT
@@ -267,7 +291,8 @@ The fields, in order, are subject, issuer,
 serial, sha256, bits, key, chain, then sorted
 .Ql san\&:
 lines for DNS names.
-Version, cipher, and the advice block are not stored.
+Version, cipher, the key exchange group, and the advice block
+are not stored.
 .Pp
 The first successful look prints
 .Dq New cert

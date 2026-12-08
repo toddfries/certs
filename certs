@@ -40,6 +40,7 @@ use IO::Socket::IP;
 use IO::Socket::SSL qw(SSL_VERIFY_NONE);
 use Net::SSLeay;
 use POSIX qw(floor);
+use Scalar::Util ();
 use Socket qw(getaddrinfo SOCK_STREAM);
 use Time::HiRes qw(time alarm);
 use Time::Local qw(timegm_modern);
@@ -184,6 +185,145 @@ sub fail_job {
 	return;
 }
 
+# Negotiated key-exchange group, read from the handshake messages that
+# IO::Socket::SSL's message callback reports. Only ServerHello (type 2,
+# key_share 0x0033) and TLS 1.2 ServerKeyExchange (type 12, named_curve)
+# are read. Anything malformed yields no group.
+my %kex_group_name = (
+	0x0017 => 'P-256 (secp256r1)',
+	0x0018 => 'P-384',
+	0x001d => 'X25519',
+	0x001e => 'X448',
+	0x11eb => 'SecP256r1MLKEM768',
+	0x11ec => 'X25519MLKEM768',
+);
+
+sub kex_group_name {
+	my ($id) = @_;
+	return '' unless defined $id;
+	return $kex_group_name{$id} // sprintf('0x%04x', $id);
+}
+
+sub kex_u16 {
+	my ($buf, $off) = @_;
+	return unpack 'n', substr($buf, $off, 2);
+}
+
+sub kex_u24 {
+	my ($buf, $off) = @_;
+	return unpack 'N', "\0" . substr($buf, $off, 3);
+}
+
+# One handshake message, header included. Returns (kind, group id) with
+# kind 'sh' or 'ske', or () when the message carries no group.
+sub kex_from_message {
+	my ($msg) = @_;
+	return () if !defined $msg || length($msg) < 4;
+	my $type = ord substr($msg, 0, 1);
+	my $len = kex_u24($msg, 1);
+	return () if length($msg) < 4 + $len;
+	my $body = substr($msg, 4, $len);
+	if ($type == 2) {
+		# legacy_version(2) random(32) session id length(1)
+		return () if length($body) < 35;
+		my $sid = ord substr($body, 34, 1);
+		my $p = 35 + $sid + 2 + 1;    # cipher suite, compression
+		return () if length($body) < $p + 2;
+		my $ext_len = kex_u16($body, $p);
+		$p += 2;
+		return () if length($body) < $p + $ext_len;
+		my $end = $p + $ext_len;
+		# A well-formed ServerHello with no key_share still counts, so
+		# it replaces an earlier HelloRetryRequest group with nothing.
+		my $found;
+		while ($p + 4 <= $end) {
+			my $etype = kex_u16($body, $p);
+			my $elen = kex_u16($body, $p + 2);
+			$p += 4;
+			return () if $p + $elen > $end;
+			if ($etype == 0x0033 && !defined $found) {
+				return () if $elen < 2;
+				$found = kex_u16($body, $p);
+			}
+			$p += $elen;
+		}
+		return () if $p != $end;
+		return ('sh', $found);
+	}
+	if ($type == 12) {
+		# ECParameters: curve_type(1) namedcurve(2). 3 is named_curve.
+		return () if length($body) < 3;
+		return () unless ord(substr($body, 0, 1)) == 3;
+		return ('ske', kex_u16($body, 1));
+	}
+	return ();
+}
+
+# Feed one callback buffer of server handshake bytes. Messages can be
+# split or joined across callbacks, so keep a tail.
+sub kex_feed {
+	my ($cap, $chunk) = @_;
+	return unless defined $chunk;
+	$cap->{buf} .= $chunk;
+	while (length($cap->{buf}) >= 4) {
+		my $len = kex_u24($cap->{buf}, 1);
+		last if length($cap->{buf}) < 4 + $len;
+		my $msg = substr($cap->{buf}, 0, 4 + $len, '');
+		my ($kind, $id) = kex_from_message($msg);
+		next unless defined $kind;
+		if ($kind eq 'sh') {
+			# The last ServerHello wins. A HelloRetryRequest is a
+			# ServerHello too, and the real one follows it.
+			$cap->{sh_seen} = 1;
+			$cap->{sh} = $id;
+			$cap->{last} = 'sh';
+		} else {
+			$cap->{ske} = $id;
+		}
+	}
+	return;
+}
+
+# TLS 1.3 takes the ServerHello key_share. TLS 1.2 takes the
+# ServerKeyExchange named curve, and only for an ECDHE suite: a DHE
+# ServerKeyExchange starts with the length of dh_p, not a curve type.
+sub kex_select {
+	my ($cap, $version, $cipher) = @_;
+	return '' unless $cap;
+	$version = '' unless defined $version;
+	$cipher = '' unless defined $cipher;
+	my $id;
+	if ($version =~ /1[._]3/) {
+		$id = $cap->{sh};
+	} elsif (($cap->{last} // '') eq 'sh' && defined $cap->{sh}) {
+		$id = $cap->{sh};
+	} elsif ($cipher =~ /ECDH/i || $cipher eq '') {
+		$id = $cap->{ske};
+	}
+	return kex_group_name($id);
+}
+
+# IO::Socket::SSL calls this as ($self, $direction, $ssl_ver,
+# $content_type, $buf, $len, $ssl). direction 0 is received, content
+# type 22 is handshake, 256 is a record header.
+sub kex_watch {
+	my ($job, $ssl) = @_;
+	return unless $ssl && $ssl->can('set_msg_callback');
+	my $cap = $job->{kex_cap} = { buf => '' };
+	Scalar::Util::weaken(my $weak = $cap);
+	eval {
+		$ssl->set_msg_callback(sub {
+			my (undef, $direction, undef, $content_type, $buf) = @_;
+			return unless $weak;
+			return unless defined $direction && $direction == 0;
+			return unless defined $content_type && $content_type == 22;
+			kex_feed($weak, $buf);
+		});
+		1;
+	};
+	return;
+}
+
 # No-arg connect is IO::Socket::IP's completion check. Writable includes
 # refusal. EINPROGRESS means try again after the next select. A true
 # return starts TLS on this same fd.
@@ -216,6 +356,7 @@ sub tls_start {
 	}
 	$ssl->blocking(0);
 	$job->{fh} = $ssl;
+	kex_watch($job, $ssl);
 	$job->{state} = 'tls';
 	return tls_step($job);
 }
@@ -245,6 +386,11 @@ sub take_cert {
 		return fail_job($job, $@ || 'no peer certificate');
 	}
 	$job->{record} = cert_record($ssl, \@chain);
+	$job->{record}{kex} = kex_select(
+		$job->{kex_cap},
+		$job->{record}{version},
+		$job->{record}{cipher},
+	);
 	$job->{pem} = cert_body(\@chain);
 	$job->{pems} = pem_list(\@chain);
 	eval { $ssl->close };
@@ -290,6 +436,7 @@ sub cert_record {
 		serial             => serial_hex($leaf),
 		dns                => [dns_names($leaf)],
 		algs               => [audit_facts($ssl, $chain)],
+		kex                => '',
 	};
 }
 
@@ -1371,6 +1518,8 @@ sub audit_self_test {
 		$fail++;
 	}
 	$fail += verbose_ext_fails();
+	my ($kex_fail, $kex_n) = kex_self_test();
+	$fail += $kex_fail;
 	my @names = (
 		[key_name(0, 'ML-DSA-87'), 'ML-DSA-87'],
 		[key_name(0, 'id-ml-dsa-44'), 'id-ml-dsa-44'],
@@ -1390,8 +1539,155 @@ sub audit_self_test {
 		printf "%d audit checks failed\n", $fail;
 		exit 1;
 	}
-	printf "audit checks %d\n", scalar(@cases) + scalar(@equiv) + 10 + scalar(@names);
+	printf "audit checks %d\n",
+		scalar(@cases) + scalar(@equiv) + 10 + scalar(@names) + $kex_n;
 	return;
+}
+
+# Synthetic handshake messages for the key-exchange group parser.
+sub kex_hs {
+	my ($type, $body) = @_;
+	return pack('C', $type) . substr(pack('N', length $body), 1) . $body;
+}
+
+sub kex_ext {
+	my ($type, $data) = @_;
+	return pack('nn', $type, length $data) . $data;
+}
+
+sub kex_sh {
+	my ($exts, %o) = @_;
+	$exts = '' unless defined $exts;
+	my $body = "\x03\x03" . ($o{random} // ("\x5a" x 32)) . "\x20" . ("\x11" x 32)
+		. "\x13\x02" . "\x00";
+	$body .= $o{no_ext_len} ? '' : pack('n', length $exts) . $exts;
+	return kex_hs(2, $body);
+}
+
+sub kex_share {
+	my ($group) = @_;
+	return kex_ext(0x0033, pack('n', $group) . pack('n', 4) . "\x01\x02\x03\x04");
+}
+
+sub kex_ske_ec {
+	my ($group, $curve_type) = @_;
+	$curve_type = 3 unless defined $curve_type;
+	return kex_hs(12, pack('C', $curve_type) . pack('n', $group) . "\x20" . ("\x07" x 32));
+}
+
+sub kex_run {
+	my (@chunks) = @_;
+	my $cap = { buf => '' };
+	kex_feed($cap, $_) for @chunks;
+	return $cap;
+}
+
+sub kex_self_test {
+	my $hrr_random = pack 'H*',
+		'cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c';
+	my $versions = kex_ext(0x002b, "\x03\x04");
+	my $fail = 0;
+	my $n = 0;
+	my $check = sub {
+		my ($name, $got, $want) = @_;
+		$n++;
+		return if $got eq $want;
+		printf "FAIL kex %s got [%s] want [%s]\n", $name, $got, $want;
+		$fail++;
+	};
+	my @names = (
+		[0x11ec, 'X25519MLKEM768'],
+		[0x001d, 'X25519'],
+		[0x0017, 'P-256 (secp256r1)'],
+		[0x0018, 'P-384'],
+		[0x001e, 'X448'],
+		[0x11eb, 'SecP256r1MLKEM768'],
+		[0x0019, '0x0019'],
+	);
+	for my $row (@names) {
+		my ($id, $want) = @$row;
+		$check->("tls13 $want",
+			kex_select(kex_run(kex_sh($versions . kex_share($id))), 'TLSv1.3', ''),
+			$want);
+		$check->("tls12 $want",
+			kex_select(kex_run(kex_sh($versions), kex_ske_ec($id)),
+				'TLSv1.2', 'ECDHE-RSA-AES256-GCM-SHA384'),
+			$want);
+	}
+	# HelloRetryRequest, then the real ServerHello.
+	$check->('hrr then serverhello',
+		kex_select(kex_run(
+			kex_sh($versions . kex_ext(0x0033, pack('n', 0x001d)), random => $hrr_random),
+			kex_sh($versions . kex_share(0x11ec)),
+		), 'TLSv1.3', ''),
+		'X25519MLKEM768');
+	# Both in one callback buffer.
+	$check->('hrr then serverhello one buffer',
+		kex_select(kex_run(
+			kex_sh($versions . kex_ext(0x0033, pack('n', 0x001d)), random => $hrr_random)
+			. kex_sh($versions . kex_share(0x11ec)),
+		), 'TLSv1.3', ''),
+		'X25519MLKEM768');
+	# The last ServerHello has no key_share: nothing, not the earlier group.
+	$check->('last serverhello missing key_share',
+		kex_select(kex_run(
+			kex_sh($versions . kex_share(0x001d)),
+			kex_sh($versions),
+		), 'TLSv1.3', ''),
+		'');
+	$check->('tls13 missing key_share',
+		kex_select(kex_run(kex_sh($versions)), 'TLSv1.3', ''), '');
+	# Truncated or malformed: no crash, nothing.
+	my $full = kex_sh($versions . kex_share(0x11ec));
+	$check->('truncated message',
+		kex_select(kex_run(substr($full, 0, length($full) - 3)), 'TLSv1.3', ''), '');
+	$check->('truncated header',
+		kex_select(kex_run(substr($full, 0, 2)), 'TLSv1.3', ''), '');
+	my $bad_ext = kex_hs(2, "\x03\x03" . ("\x5a" x 32) . "\x00" . "\x13\x02\x00"
+		. pack('n', 8) . pack('nn', 0x0033, 40) . "\x11\xec");
+	$check->('extension overruns list',
+		kex_select(kex_run($bad_ext), 'TLSv1.3', ''), '');
+	my $short_share = kex_sh($versions . kex_ext(0x0033, "\x11"));
+	$check->('key_share one byte',
+		kex_select(kex_run($short_share), 'TLSv1.3', ''), '');
+	my $list_short = kex_hs(2, "\x03\x03" . ("\x5a" x 32) . "\x00" . "\x13\x02\x00"
+		. pack('n', 40) . kex_share(0x11ec));
+	$check->('extension list longer than body',
+		kex_select(kex_run($list_short), 'TLSv1.3', ''), '');
+	$check->('empty buffer', kex_select(kex_run(''), 'TLSv1.3', ''), '');
+	$check->('undef capture', kex_select(undef, 'TLSv1.3', ''), '');
+	# Split across callbacks, one byte at a time.
+	my $cap = { buf => '' };
+	kex_feed($cap, substr($full, $_, 1)) for 0 .. length($full) - 1;
+	$check->('split across callbacks', kex_select($cap, 'TLSv1.3', ''), 'X25519MLKEM768');
+	# TLS 1.2 without ServerKeyExchange (static RSA).
+	$check->('tls12 no ske',
+		kex_select(kex_run(kex_sh('')), 'TLSv1.2', 'AES256-GCM-SHA384'), '');
+	# TLS 1.2 DHE ServerKeyExchange: first bytes are the dh_p length.
+	$check->('tls12 dhe ske',
+		kex_select(kex_run(kex_ske_ec(0x0017)), 'TLSv1.2', 'DHE-RSA-AES256-GCM-SHA384'), '');
+	# Explicit curve (curve_type 1) is not a named curve.
+	$check->('tls12 explicit curve',
+		kex_select(kex_run(kex_ske_ec(0x0017, 1)), 'TLSv1.2', 'ECDHE-RSA-AES128-GCM-SHA256'), '');
+	# Snapshot: the group is not a stored field.
+	my $snap = snapshot_text({ kex => 'X25519MLKEM768', serial => 'abc' });
+	$check->('snapshot excludes group',
+		($snap =~ /Key Exchange|kex|X25519MLKEM768/ ? 'present' : 'absent'), 'absent');
+	# Verbose: printed after the alias lines, only when known.
+	my $buf = '';
+	open my $out, '>', \$buf or die "cannot capture verbose output: $!";
+	my $prev = select $out;
+	print_verbose({ serial => 'abc', dns => ['example.com'], kex => 'X25519MLKEM768' });
+	print_verbose({ serial => 'def', dns => ['example.org'], kex => '' });
+	select $prev;
+	close $out;
+	my $pad = detail_pad();
+	$check->('verbose group after alias',
+		($buf =~ /^\Q$pad\Ealias example\.com\n\Q$pad\EKey Exchange Group X25519MLKEM768\n/m
+			? 'yes' : 'no'), 'yes');
+	my $lines = () = $buf =~ /Key Exchange Group/g;
+	$check->('verbose no group when unknown', $lines, 1);
+	return ($fail, $n);
 }
 
 sub print_verbose {
@@ -1419,6 +1715,10 @@ sub print_verbose {
 	}
 	foreach my $alias (sort @{ $rec->{dns} // [] }) {
 		printf "%salias %s\n", $pad, $alias;
+	}
+	# Handshake fact, printed with -v only. Not a snapshot field.
+	if (defined $rec->{kex} && $rec->{kex} ne '') {
+		printf "%sKey Exchange Group %s\n", $pad, $rec->{kex};
 	}
 	return;
 }
@@ -1526,11 +1826,11 @@ EOF
 		qr/alias example\.com\n\Q$pad\Ealias www\.example\.com/,
 		qr/X509v3 SCT Version: v1 \(0x0\)/,
 		qr/X509v3 SCT Log ID: ${\join(':', ('11') x 16)}:${\join(':', ('22') x 16)}/,
-		qr/X509v3 SCT Timestamp: Jan  1 00:00:00 1970 GMT/,
+		qr/X509v3 SCT Timestamp: Jan  1 00:00:00(?:\.\d+)? 1970 GMT/,
 		qr/X509v3 SCT Extensions: none/,
 		qr/X509v3 SCT Signature: ecdsa-with-SHA256 AB:CD/,
 		qr/X509v3 SCT Log ID: ${\join(':', ('33') x 16)}:${\join(':', ('44') x 16)}/,
-		qr/X509v3 SCT Timestamp: Jan  1 00:00:01 1970 GMT/,
+		qr/X509v3 SCT Timestamp: Jan  1 00:00:01(?:\.\d+)? 1970 GMT/,
 	);
 	for my $re (@want) {
 		next if $text =~ $re;
