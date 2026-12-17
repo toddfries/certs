@@ -1357,11 +1357,20 @@ sub advice_rows {
 
 sub audit_lines {
 	my ($facts) = @_;
-	my (%seen, %items);
+	my (%seen, %items, %used);
+	# A negotiated name is already on the page. Do not repeat it as advertised.
+	for my $fact (@$facts) {
+		next unless ($fact->{kind} // '') eq 'used';
+		$used{ $fact->{area} // '' }{ $fact->{name} // '' } = 1;
+	}
 	my $seq = 0;
 	for my $fact (@$facts) {
-		my $found = classify_alg($fact->{area}, $fact->{name}, $fact->{self_signed});
-		my $label = ($fact->{kind} // '') . ':' . $fact->{name};
+		my $kind = $fact->{kind} // '';
+		my $area = $fact->{area} // '';
+		my $name = $fact->{name} // '';
+		next if $kind eq 'advertised' && $used{$area}{$name};
+		my $found = classify_alg($area, $name, $fact->{self_signed});
+		my $label = $kind . ':' . $name;
 		next if $seen{ $found->{category} }{$label}++;
 		push @{ $items{ $found->{category} } }, {
 			kind     => $fact->{kind} // '',
@@ -1800,6 +1809,31 @@ sub audit_peel_self_test {
 		&& kex_group_name(0x0019) eq '0x0019';
 	if (!$rule_ok) {
 		print "FAIL group rule names\n";
+		$fail++;
+	}
+	my $once = join("\n", audit_lines([
+		{ area => 'protocol', kind => 'advertised', name => 'TLS 1.3' },
+		{ area => 'protocol', kind => 'used', name => 'TLS 1.3' },
+		{ area => 'protocol', kind => 'advertised', name => 'TLS 1.2' },
+		{ area => 'cipher', kind => 'used', name => 'TLS_AES_256_GCM_SHA384' },
+		{ area => 'cipher', kind => 'advertised', name => 'TLS_AES_256_GCM_SHA384' },
+		{ area => 'cipher', kind => 'advertised', name => 'TLS_AES_128_GCM_SHA256' },
+		{ area => 'group', kind => 'advertised', name => 'X25519MLKEM768' },
+		{ area => 'group', kind => 'used', name => 'X25519MLKEM768' },
+		{ area => 'group', kind => 'advertised', name => 'x25519' },
+	]));
+	$n++;
+	my $n_only = $once =~ /N TLS 1\.3 +-> TLS 1\.3/
+		&& $once !~ /A TLS 1\.3 /
+		&& $once =~ /A TLS 1\.2 +-> TLS 1\.3/
+		&& $once =~ /N TLS_AES_256_GCM_SHA384 +-> TLS_AES_256_GCM_SHA384/
+		&& $once !~ /A TLS_AES_256_GCM_SHA384 /
+		&& $once =~ /A TLS_AES_128_GCM_SHA256 +-> TLS_AES_128_GCM_SHA256/
+		&& $once =~ /N X25519MLKEM768 +-> X25519MLKEM768/
+		&& $once !~ /A X25519MLKEM768 /
+		&& $once =~ /A x25519 +-> X25519MLKEM768/;
+	if (!$n_only) {
+		print "FAIL negotiated name repeated as advertised:\n$once\n";
 		$fail++;
 	}
 	return ($fail, $n);
