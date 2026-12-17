@@ -12,9 +12,9 @@ Copyright is ISC. Append the year on the copyright line when it changes.
 
 The basename of `$0` selects the mode.
 
-`certs [-v] [-S sni] [-c conf] [-s sections] [-r regex]`, or the same with one or more `host:port` (or `host port`) arguments. No host arguments: read `~/.config/certs/conf` through ReadConf and Config::Tiny. `-s` defaults to `check`. A key `host:port` is used when its value is greater than 0. Sweep only the sections that were named. Host arguments do not open the conf. The port is explicit. Several hosts share one `select`. `-q` is not a certs flag.
+`certs [-a] [-v] [-S sni] [-c conf] [-s sections] [-r regex]`, or the same with one or more `host:port` (or `host port`) arguments. No host arguments: read `~/.config/certs/conf` through ReadConf and Config::Tiny. `-s` defaults to `check`. A key `host:port` is used when its value is greater than 0. Sweep only the sections that were named. Host arguments do not open the conf. The port is explicit. Several hosts share one `select`. `-q` is not a certs flag. `-a` is audit mode. Without it, each host is one handshake.
 
-`showcert [-v] [-q] [-n] [-f] [-o] [-s sni] host:port` is one host. `-s` is the SNI name. `certs -S` is SNI for a table or a sweep. `-n` prints the saved snapshot and does not connect. `-q` prints only for a new cert, a change, or a failure. `-f` prints the snapshot. `-o` writes `0.pem`, `1.pem`, … from memory.
+`showcert [-a] [-v] [-q] [-n] [-f] [-o] [-s sni] host:port` is one host. `-s` is the SNI name. `certs -S` is SNI for a table or a sweep. `-n` prints the saved snapshot and does not connect. `-q` prints only for a new cert, a change, or a failure. `-f` prints the snapshot. `-o` writes `0.pem`, `1.pem`, … from memory. `-a` is the same audit as `certs`. The snapshot is still the first handshake.
 
 ## Collection and archive
 
@@ -46,7 +46,7 @@ Every successful host prints it, including `showcert -q`. One `Security advice:`
 
 UNKNOWN and INFO keep those words. The JSON keeps the enum names.
 
-Under each heading the columns are `(N)egotiated/(A)dvertised -> Best`. `N` is the negotiated version and cipher. `A` is the key and the signature on each certificate the server sent. The same name is one row. A different size or signature is its own row. `Best` is the Good to go stand-in for anything worse than Good for longer. Good for longer and Good to go point `Best` at the same name. UNKNOWN and INFO use `?`.
+Under each heading the columns are `(N)egotiated/(A)dvertised -> Best`. `N` is the negotiated version and cipher, and with `-a` the negotiated group. `A` without `-a` is the key and the signature on each certificate the server sent. With `-a`, `A` also lists each protocol, cipher, and group the probes accepted. The same name is one row. A different size or signature is its own row. The same name can be both `N` and `A`. `Best` is the Good to go stand-in for anything worse than Good for longer. Good for longer and Good to go point `Best` at the same name. UNKNOWN and INFO use `?`.
 
 The stand-ins are the `use_now` object in `certs-rules.json`: TLS 1.3; `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`; `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`; `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`. Cipher choice follows ChaCha, else AES-128, else the AES-256 suite. Group choice follows P-256, else P-384 or P-521, else the X25519 hybrid. Key and signature choice follows ML-DSA-44 for Ed25519 and ECDSA P-256-class, ML-DSA-87 for ECDSA P-521, Ed448, and RSA 4096 and up, and ML-DSA-65 otherwise.
 
@@ -56,7 +56,9 @@ A self-signed certificate (subject equals issuer) signed with MD5 or SHA-1 is IN
 
 Cipher rules are first match, in file order. That order is load-bearing: NEVER tokens, then the three exact TLS 1.3 names, then `TLS_AES_128_CCM_SHA256`, then REMOVE (implicit CBC and static RSA), then ECDHE or DHE with an AEAD, else UNKNOWN. `DHE` is a substring of `ECDHE`. `3DES` and `DES-CBC3` must not match single DES. A TLS 1.3 suite must match Good to go before a SHA or CBC rule. `bits_below` does not fail closed when the name matches and the size is large enough, so RSA-2048 falls through to Good for a bit.
 
-On this LibreSSL one handshake does not reveal the server's offered cipher list. `get_ciphers` is the client list. `get_shared_ciphers` is empty. `get_sigalgs` is not there. Do not label the client list as advertised. The negotiated group is read from the handshake with the IO::Socket::SSL message callback and printed by `-v` as `Key Exchange Group <name>`. It is not a snapshot field and not a security-advice fact. Do not add an offered-suite, offered-version, or offered-group probe unless asked.
+On this LibreSSL one handshake does not reveal the server's offered cipher list. `get_ciphers` is the client list. `get_shared_ciphers` is empty. `get_sigalgs` is not there. Do not label the client list as advertised. The negotiated group is read from the handshake with the IO::Socket::SSL message callback and printed by `-v` as `Key Exchange Group <name>`. It is not a snapshot field. It is a security-advice fact only when `-a` is set, and then the row uses the rule token (`x25519`, `secp256r1`, `X25519MLKEM768`), not the verbose name.
+
+`-a` is the offered-suite probe, on `certs` and `showcert`. A run without `-a` stays one handshake per host. With `-a`, after that handshake succeeds, more connections vary the ClientHello. For each protocol version this library can construct, the remaining cipher names are offered together, the one suite the server selects is recorded and removed, and the offer is repeated until the handshake fails. ChaCha20 stays at the end of the offer. Anonymous and export names stay after that. A refused offer of more than one name is split in half and each half is tried, so a ClientHello rejected for its size is not treated as accepting nothing. The same removal is then applied to key-exchange groups on the highest accepted version. Only group names `CTX_set1_groups_list` accepts are offered. TLS 1.3-only groups are not offered to a TLS 1.2 probe. A probe that fails does not fail the host and does not change the snapshot. A version or suite this library cannot put in a ClientHello is omitted, not reported as absent.
 
 ## Proof
 
@@ -73,3 +75,7 @@ sourced 20261029. Read agent-core through the index date 2026-10-29 on 2026-12-0
 ## draft-ietf-tls-mldsa
 
 sourced 20261205. FIPS 204 and RFC 9881 are published. The TLS signature-scheme text is `draft-ietf-tls-mldsa-06`, pinned in `mldsa/PIN`. Code points `0x0904`, `0x0905`, and `0x0906` are assigned. `mldsa/tls-mldsa.c` signs the RFC 9846 section 4.5.2 CertificateVerify content with an empty FIPS 204 context, using the static libcrypto primitive. `mldsa/check-draft.sh` compares the pin with the datatracker. libssl does not advertise the schemes, so httpd cannot serve an ML-DSA certificate. Server-then-client support in libssl is `future-todo.md`. Do not install it. A key name containing ML-DSA must be matched before the DSA rule.
+
+## Audit mode
+
+sourced 20261217. `-a` peels protocols, ciphers, and groups the way testssl.sh 3.2.5 peels ciphers: offer the remaining set, record the one selection, remove it, repeat. The advice categories are unchanged. `Best` is what to move toward. `perl certs --self-test` covers the peel without a network. A live audit sets `TLS_PL_ROOT` to a temp directory.

@@ -17,15 +17,17 @@
 # certs - TLS expiry for a config section, or for host:port arguments.
 # Invoked as showcert, it is a one-host change check against a field snapshot.
 #
-#   certs [-v] [-S sni] [-c conf] [-s sections] [-r regex]
-#   certs [-v] [-S sni] host:port [host:port ...]
-#   showcert [-v] [-q] [-n] [-f] [-o] [-s sni] host:port
+#   certs [-a] [-v] [-S sni] [-c conf] [-s sections] [-r regex]
+#   certs [-a] [-v] [-S sni] host:port [host:port ...]
+#   showcert [-a] [-v] [-q] [-n] [-f] [-o] [-s sni] host:port
 #
 # Host arguments do not open the conf. The port is explicit.
 # Exit 0 when every host returns a certificate, 1 when any fails, 2 on bad usage.
 # Archive: $TLS_PL_ROOT or ~/var/tls-pl. Budgets: TLS_PL_INFLIGHT, TLS_PL_BUDGET, TLS_PL_LOOKUP.
 # showcert snapshots: $root/seen/<host>_<port>.txt. The diff is computed here.
-# Every successful host also prints the five algorithm categories that matched.
+# Every successful host also prints the algorithm categories that matched.
+# -a opens more connections and adds the protocols, ciphers, and groups
+# the server accepted. A poll without -a is one handshake.
 
 use strict;
 use warnings;
@@ -46,14 +48,14 @@ use Time::HiRes qw(time alarm);
 use Time::Local qw(timegm_modern);
 
 sub usage {
-	warn "usage: certs [-v] [-S sni] [-c conf] [-s sections] [-r regex]\n";
-	warn "       certs [-v] [-S sni] host:port [host:port ...]\n";
-	warn "       certs [-v] [-S sni] host port [host port ...]\n";
+	warn "usage: certs [-a] [-v] [-S sni] [-c conf] [-s sections] [-r regex]\n";
+	warn "       certs [-a] [-v] [-S sni] host:port [host:port ...]\n";
+	warn "       certs [-a] [-v] [-S sni] host port [host port ...]\n";
 	return;
 }
 
 sub usage_show {
-	warn "usage: showcert [-v] [-q] [-n] [-f] [-o] [-s sni] host:port\n";
+	warn "usage: showcert [-a] [-v] [-q] [-n] [-f] [-o] [-s sni] host:port\n";
 	return;
 }
 
@@ -204,6 +206,54 @@ sub kex_group_name {
 	return $kex_group_name{$id} // sprintf('0x%04x', $id);
 }
 
+# Advice matches these tokens exactly. The verbose line keeps the friendly
+# name from kex_group_name. 0x11eb/11ec/11ed are RFC 10024.
+my %kex_rule_name = (
+	0x0001 => 'sect163k1',
+	0x0002 => 'sect163r1',
+	0x0003 => 'sect163r2',
+	0x0004 => 'sect193r1',
+	0x0005 => 'sect193r2',
+	0x0006 => 'sect233k1',
+	0x0007 => 'sect233r1',
+	0x0008 => 'sect239k1',
+	0x0009 => 'sect283k1',
+	0x000a => 'sect283r1',
+	0x000b => 'sect409k1',
+	0x000c => 'sect409r1',
+	0x000d => 'sect571k1',
+	0x000e => 'sect571r1',
+	0x000f => 'secp160k1',
+	0x0010 => 'secp160r1',
+	0x0011 => 'secp160r2',
+	0x0012 => 'secp192k1',
+	0x0013 => 'secp192r1',
+	0x0015 => 'secp224r1',
+	0x0016 => 'secp256k1',
+	0x0017 => 'secp256r1',
+	0x0018 => 'secp384r1',
+	0x0019 => 'secp521r1',
+	0x001a => 'brainpoolP256r1',
+	0x001b => 'brainpoolP384r1',
+	0x001c => 'brainpoolP512r1',
+	0x001d => 'x25519',
+	0x001e => 'x448',
+	0x0100 => 'ffdhe2048',
+	0x0101 => 'ffdhe3072',
+	0x0102 => 'ffdhe4096',
+	0x0103 => 'ffdhe6144',
+	0x0104 => 'ffdhe8192',
+	0x11eb => 'SecP256r1MLKEM768',
+	0x11ec => 'X25519MLKEM768',
+	0x11ed => 'SecP384r1MLKEM1024',
+);
+
+sub kex_rule_name {
+	my ($id) = @_;
+	return '' unless defined $id;
+	return $kex_rule_name{$id} // '';
+}
+
 sub kex_u16 {
 	my ($buf, $off) = @_;
 	return unpack 'n', substr($buf, $off, 2);
@@ -287,19 +337,26 @@ sub kex_feed {
 # TLS 1.3 takes the ServerHello key_share. TLS 1.2 takes the
 # ServerKeyExchange named curve, and only for an ECDHE suite: a DHE
 # ServerKeyExchange starts with the length of dh_p, not a curve type.
-sub kex_select {
+sub kex_select_id {
 	my ($cap, $version, $cipher) = @_;
-	return '' unless $cap;
+	return undef unless $cap;
 	$version = '' unless defined $version;
 	$cipher = '' unless defined $cipher;
-	my $id;
 	if ($version =~ /1[._]3/) {
-		$id = $cap->{sh};
-	} elsif (($cap->{last} // '') eq 'sh' && defined $cap->{sh}) {
-		$id = $cap->{sh};
-	} elsif ($cipher =~ /ECDH/i || $cipher eq '') {
-		$id = $cap->{ske};
+		return $cap->{sh};
 	}
+	if (($cap->{last} // '') eq 'sh' && defined $cap->{sh}) {
+		return $cap->{sh};
+	}
+	if ($cipher =~ /ECDH/i || $cipher eq '') {
+		return $cap->{ske};
+	}
+	return undef;
+}
+
+sub kex_select {
+	my $id = kex_select_id(@_);
+	return '' unless defined $id;
 	return kex_group_name($id);
 }
 
@@ -1340,6 +1397,414 @@ sub print_audit {
 	return;
 }
 
+# Offer at most this many names in one ClientHello. A larger leftover
+# waits for the next round. testssl.sh uses 128 because some servers
+# reject a list at least that long; this stays under that.
+sub audit_peel_cap { 64 }
+
+# $offer->(\@names) returns the one name the server selected, or ''.
+# The selected name is removed and the offer is repeated. An empty
+# selection, a repeated selection, or a selection that was not in the
+# offer stops that batch. A failed offer of more than one name is split
+# in half so a ClientHello rejected for its size is not "accepts nothing".
+# A leading { cap => N } is the batch size, used by the self-test.
+sub audit_peel {
+	my ($offer, @left) = @_;
+	my $cap = audit_peel_cap();
+	if (@left && ref($left[0]) eq 'HASH') {
+		$cap = $left[0]{cap} if defined $left[0]{cap};
+		shift @left;
+	}
+	return _audit_peel($offer, $cap, @left);
+}
+
+sub _audit_peel {
+	my ($offer, $cap, @left) = @_;
+	$cap = 1 if !defined $cap || $cap < 1;
+	my @found;
+	my %seen;
+	while (@left) {
+		my $n = @left < $cap ? scalar(@left) : $cap;
+		my @bundle = @left[0 .. $n - 1];
+		my $pick = eval { $offer->(\@bundle) };
+		$pick = '' if $@ || !defined $pick;
+		if ($pick eq '') {
+			last if @bundle < 2;
+			my $mid = int(@bundle / 2);
+			push @found, _audit_peel($offer, $cap, @bundle[0 .. $mid - 1]);
+			push @found, _audit_peel($offer, $cap, @bundle[$mid .. $#bundle]);
+			push @found, _audit_peel($offer, $cap, @left[$n .. $#left])
+				if @left > $n;
+			last;
+		}
+		last if $seen{$pick}++;
+		last unless grep { $_ eq $pick } @bundle;
+		push @found, $pick;
+		@left = grep { $_ ne $pick } @left;
+	}
+	return @found;
+}
+
+# ChaCha20 last, so a server that prioritizes it is the side choosing.
+# Anonymous and export names last, so they are not in the first half
+# when a large offer is split.
+sub audit_cipher_order {
+	my @chacha = grep { /CHACHA/i } @_;
+	my @bad = grep { /NULL|anon|ADH|AECDH|EXP/i && !/CHACHA/i } @_;
+	my @rest = grep { !/CHACHA/i && !/NULL|anon|ADH|AECDH|EXP/i } @_;
+	return (@rest, @chacha, @bad);
+}
+
+sub audit_versions {
+	my @v;
+	if (defined &Net::SSLeay::CTX_set_min_proto_version
+		&& defined &Net::SSLeay::CTX_set_max_proto_version
+		&& eval { Net::SSLeay::TLS1_3_VERSION() }) {
+		push @v, ['TLSv1_3', 'TLS 1.3'];
+	}
+	push @v, ['TLSv1_2', 'TLS 1.2'] if defined &Net::SSLeay::CTX_tlsv1_2_new;
+	push @v, ['TLSv1_1', 'TLS 1.1'] if defined &Net::SSLeay::CTX_tlsv1_1_new;
+	push @v, ['TLSv1', 'TLS 1.0'] if defined &Net::SSLeay::CTX_tlsv1_new;
+	push @v, ['SSLv3', 'SSLv3'] if defined &Net::SSLeay::CTX_v3_new;
+	return @v;
+}
+
+{
+my %cipher_cache;
+
+sub audit_cipher_catalog {
+	my ($ver) = @_;
+	return @{ $cipher_cache{$ver} } if $cipher_cache{$ver};
+	my @names;
+	if ($ver eq 'TLSv1_3') {
+		my @want = qw(
+			TLS_AES_256_GCM_SHA384
+			TLS_AES_128_GCM_SHA256
+			TLS_CHACHA20_POLY1305_SHA256
+			TLS_AES_128_CCM_SHA256
+			TLS_AES_128_CCM_8_SHA256
+		);
+		for my $name (@want) {
+			next unless defined &Net::SSLeay::CTX_set_ciphersuites;
+			my $ctx = Net::SSLeay::CTX_new();
+			next unless $ctx;
+			my $ok = eval { Net::SSLeay::CTX_set_ciphersuites($ctx, $name) };
+			Net::SSLeay::CTX_free($ctx);
+			push @names, $name if $ok;
+		}
+		@names = audit_cipher_order(@names);
+		$cipher_cache{$ver} = \@names;
+		return @names;
+	}
+	my $new =
+		$ver eq 'TLSv1_2' ? \&Net::SSLeay::CTX_tlsv1_2_new :
+		$ver eq 'TLSv1_1' ? \&Net::SSLeay::CTX_tlsv1_1_new :
+		$ver eq 'TLSv1'   ? \&Net::SSLeay::CTX_tlsv1_new :
+		$ver eq 'SSLv3'   ? \&Net::SSLeay::CTX_v3_new :
+		undef;
+	if (!$new || !defined &$new) {
+		$cipher_cache{$ver} = [];
+		return ();
+	}
+	my $ctx = $new->();
+	if (!$ctx) {
+		$cipher_cache{$ver} = [];
+		return ();
+	}
+	Net::SSLeay::CTX_set_cipher_list($ctx, 'ALL:COMPLEMENTOFALL')
+		or Net::SSLeay::CTX_set_cipher_list($ctx, 'ALL');
+	my $ssl = Net::SSLeay::new($ctx);
+	if ($ssl) {
+		for (my $i = 0; ; $i++) {
+			my $c = Net::SSLeay::get_cipher_list($ssl, $i);
+			last if !defined $c || $c eq '';
+			next if $c =~ /\ATLS_(?:AES_|CHACHA20_)/;
+			push @names, $c;
+		}
+		Net::SSLeay::free($ssl);
+	}
+	Net::SSLeay::CTX_free($ctx);
+	@names = audit_cipher_order(@names);
+	$cipher_cache{$ver} = \@names;
+	return @names;
+}
+}
+
+# id, rule token, tls1.3-only, offer names this library might accept.
+# The first offer name CTX_set1_groups_list accepts is the one sent.
+sub audit_group_table {
+	return (
+		[0x11ec, 'X25519MLKEM768', 1, 'X25519MLKEM768'],
+		[0x11eb, 'SecP256r1MLKEM768', 1, 'SecP256r1MLKEM768'],
+		[0x11ed, 'SecP384r1MLKEM1024', 1, 'SecP384r1MLKEM1024'],
+		[0x001d, 'x25519', 0, 'X25519'],
+		[0x001e, 'x448', 0, 'X448'],
+		[0x0017, 'secp256r1', 0, 'P-256', 'prime256v1'],
+		[0x0018, 'secp384r1', 0, 'P-384', 'secp384r1'],
+		[0x0019, 'secp521r1', 0, 'P-521', 'secp521r1'],
+		[0x0100, 'ffdhe2048', 0, 'ffdhe2048'],
+		[0x0101, 'ffdhe3072', 0, 'ffdhe3072'],
+		[0x0102, 'ffdhe4096', 0, 'ffdhe4096'],
+		[0x0103, 'ffdhe6144', 0, 'ffdhe6144'],
+		[0x0104, 'ffdhe8192', 0, 'ffdhe8192'],
+		[0x0015, 'secp224r1', 0, 'secp224r1'],
+		[0x0016, 'secp256k1', 0, 'secp256k1'],
+		[0x0013, 'secp192r1', 0, 'prime192v1', 'secp192r1'],
+		[0x0012, 'secp192k1', 0, 'secp192k1'],
+		[0x001a, 'brainpoolP256r1', 0, 'brainpoolP256r1'],
+		[0x001b, 'brainpoolP384r1', 0, 'brainpoolP384r1'],
+		[0x001c, 'brainpoolP512r1', 0, 'brainpoolP512r1'],
+		[0x0001, 'sect163k1', 0, 'sect163k1'],
+		[0x0002, 'sect163r1', 0, 'sect163r1'],
+		[0x0003, 'sect163r2', 0, 'sect163r2'],
+		[0x0004, 'sect193r1', 0, 'sect193r1'],
+		[0x0005, 'sect193r2', 0, 'sect193r2'],
+		[0x0006, 'sect233k1', 0, 'sect233k1'],
+		[0x0007, 'sect233r1', 0, 'sect233r1'],
+		[0x0008, 'sect239k1', 0, 'sect239k1'],
+		[0x0009, 'sect283k1', 0, 'sect283k1'],
+		[0x000a, 'sect283r1', 0, 'sect283r1'],
+		[0x000b, 'sect409k1', 0, 'sect409k1'],
+		[0x000c, 'sect409r1', 0, 'sect409r1'],
+		[0x000d, 'sect571k1', 0, 'sect571k1'],
+		[0x000e, 'sect571r1', 0, 'sect571r1'],
+		[0x000f, 'secp160k1', 0, 'secp160k1'],
+		[0x0010, 'secp160r1', 0, 'secp160r1'],
+		[0x0011, 'secp160r2', 0, 'secp160r2'],
+	);
+}
+
+{
+my $group_cache;
+
+sub audit_group_offer_ok {
+	my ($name) = @_;
+	return 0 unless defined &Net::SSLeay::CTX_set1_groups_list;
+	my $ctx = Net::SSLeay::CTX_new();
+	return 0 unless $ctx;
+	my $ok = eval { Net::SSLeay::CTX_set1_groups_list($ctx, $name) };
+	Net::SSLeay::CTX_free($ctx);
+	return $ok ? 1 : 0;
+}
+
+sub audit_groups_for {
+	my ($version) = @_;
+	if (!$group_cache) {
+		my @rows;
+		for my $row (audit_group_table()) {
+			my ($id, $rule, $tls13, @offer) = @$row;
+			my $use;
+			for my $name (@offer) {
+				if (audit_group_offer_ok($name)) {
+					$use = $name;
+					last;
+				}
+			}
+			next unless defined $use;
+			push @rows, { id => $id, key => $rule, offer => $use, tls13 => $tls13 };
+		}
+		$group_cache = \@rows;
+	}
+	my $tls13 = ($version // '') eq 'TLSv1_3';
+	return grep { $tls13 || !$_->{tls13} } @$group_cache;
+}
+}
+
+# One blocking handshake. Undef means this offer was not accepted.
+# A library that cannot build the context returns undef too; the caller
+# records only offers that complete, so an untestable name is omitted.
+sub audit_connect {
+	my ($job, %opt) = @_;
+	my $info = eval { lookup($job->{host}, $job->{port}, 3) };
+	return if $@ || !$info;
+	my $sock = IO::Socket::IP->new(
+		PeerAddrInfo => $info,
+		Timeout      => 5,
+	);
+	return unless $sock;
+	my %ssl = (
+		SSL_startHandshake => 0,
+		SSL_verify_mode    => SSL_VERIFY_NONE,
+		SSL_hostname       => ($job->{sni} // $job->{host}),
+	);
+	$ssl{SSL_version} = $opt{version}
+		if defined $opt{version} && $opt{version} ne '';
+	$ssl{SSL_cipher_list} = $opt{cipher_list}
+		if defined $opt{cipher_list} && $opt{cipher_list} ne '';
+	$ssl{SSL_ciphersuites} = $opt{ciphersuites}
+		if defined $opt{ciphersuites} && $opt{ciphersuites} ne '';
+	$ssl{SSL_ecdh_curve} = $opt{groups}
+		if defined $opt{groups} && $opt{groups} ne '';
+	Net::SSLeay::ERR_clear_error() if defined &Net::SSLeay::ERR_clear_error;
+	my $ssl = eval { IO::Socket::SSL->start_SSL($sock, %ssl) };
+	if (!$ssl) {
+		eval { $sock->close };
+		return;
+	}
+	my $watch = {};
+	kex_watch($watch, $ssl);
+	$ssl->blocking(1);
+	my $ok = eval { $ssl->connect_SSL(Timeout => 5) };
+	my $result;
+	if ($ok) {
+		my $version = tls_version_label(eval { $ssl->get_sslversion } // '');
+		my $cipher = eval { $ssl->get_cipher } // '';
+		my $id = kex_select_id($watch->{kex_cap}, $version, $cipher);
+		$result = {
+			version => $version,
+			cipher  => $cipher,
+			kex_id  => $id,
+		};
+	}
+	eval { $ssl->close };
+	return $result;
+}
+
+sub audit_collect {
+	my ($job) = @_;
+	my @facts;
+	my $used = kex_rule_name(kex_select_id(
+		$job->{kex_cap},
+		$job->{record}{version},
+		$job->{record}{cipher},
+	));
+	push @facts, { area => 'group', kind => 'used', name => $used } if $used ne '';
+
+	my @accepted;
+	for my $ver (audit_versions()) {
+		my ($sslver, $proto) = @$ver;
+		my @ciphers = audit_cipher_catalog($sslver);
+		next unless @ciphers;
+		my @found = audit_peel(sub {
+			my ($bundle) = @_;
+			my $hit = audit_connect(
+				$job,
+				version => $sslver,
+				$sslver eq 'TLSv1_3'
+					? (ciphersuites => join(':', @$bundle))
+					: (cipher_list => join(':', @$bundle)),
+			);
+			return '' unless $hit;
+			return '' unless protocol_name($hit->{version}) eq $proto;
+			return $hit->{cipher} // '';
+		}, @ciphers);
+		next unless @found;
+		push @facts, { area => 'protocol', kind => 'advertised', name => $proto };
+		push @facts, { area => 'cipher', kind => 'advertised', name => $_ } for @found;
+		push @accepted, { version => $sslver, ciphers => \@found };
+	}
+	return @facts unless @accepted;
+
+	my $top = $accepted[0];
+	my @groups = audit_groups_for($top->{version});
+	return @facts unless @groups;
+	my %by_key = map { $_->{key} => $_ } @groups;
+	my @gfound = audit_peel(sub {
+		my ($bundle) = @_;
+		my @spec = map { $by_key{$_} } @$bundle;
+		my $list = join(':', @{ $top->{ciphers} });
+		my $hit = audit_connect(
+			$job,
+			version => $top->{version},
+			$top->{version} eq 'TLSv1_3'
+				? (ciphersuites => $list)
+				: (cipher_list => $list),
+			groups => join(':', map { $_->{offer} } @spec),
+		);
+		return '' unless $hit && defined $hit->{kex_id};
+		for my $g (@spec) {
+			return $g->{key} if $g->{id} == $hit->{kex_id};
+		}
+		return '';
+	}, map { $_->{key} } @groups);
+	push @facts, { area => 'group', kind => 'advertised', name => $_ } for @gfound;
+	return @facts;
+}
+
+# After the poll handshake. Does not change the snapshot or the exit status.
+sub audit_host {
+	my ($job) = @_;
+	return unless $job && ($job->{state} // '') eq 'done' && $job->{record};
+	my @extra = eval { audit_collect($job) };
+	return if $@;
+	push @{ $job->{record}{algs} }, @extra;
+	return;
+}
+
+sub audit_peel_self_test {
+	my $fail = 0;
+	my $n = 0;
+	my $check = sub {
+		my ($name, $got, $want) = @_;
+		$n++;
+		my $g = join(',', @$got);
+		return if $g eq $want;
+		printf "FAIL peel %s got [%s] want [%s]\n", $name, $g, $want;
+		$fail++;
+	};
+	$check->('prefer A then C',
+		[audit_peel(sub {
+			my ($left) = @_;
+			for my $x (@$left) {
+				return $x if $x eq 'A' || $x eq 'C';
+			}
+			return '';
+		}, qw(A B C D))],
+		'A,C');
+	$check->('repeat stops',
+		[audit_peel(sub { 'A' }, qw(A B C))],
+		'A');
+	$check->('pick outside offer stops',
+		[audit_peel(sub { 'Z' }, qw(A B))],
+		'');
+	$check->('empty offer',
+		[audit_peel(sub { 'A' })],
+		'');
+	$check->('split finds singletons',
+		[audit_peel(sub {
+			my ($left) = @_;
+			return '' if @$left != 1;
+			return $left->[0] if $left->[0] eq 'A' || $left->[0] eq 'C';
+			return '';
+		}, qw(A B C D))],
+		'A,C');
+	$check->('cap window',
+		[audit_peel(sub {
+			my ($left) = @_;
+			return $left->[0];
+		}, { cap => 2 }, qw(A B C D))],
+		'A,B,C,D');
+	my $text = join("\n", audit_lines([
+		{ area => 'protocol', kind => 'advertised', name => 'TLS 1.2' },
+		{ area => 'cipher', kind => 'advertised', name => 'ECDHE-RSA-AES128-GCM-SHA256' },
+		{ area => 'group', kind => 'used', name => 'x25519' },
+		{ area => 'group', kind => 'advertised', name => 'X25519MLKEM768' },
+		{ area => 'group', kind => 'advertised', name => 'secp256r1' },
+	]));
+	$n++;
+	if ($text !~ /A TLS 1\.2 +-> TLS 1\.3/
+		|| $text !~ /N x25519 +-> X25519MLKEM768/
+		|| $text !~ /A secp256r1 +-> SecP256r1MLKEM768/
+		|| $text !~ /A X25519MLKEM768 +-> X25519MLKEM768/
+		|| $text =~ /Remove ASAP/) {
+		print "FAIL peel advice:\n$text\n";
+		$fail++;
+	}
+	$n++;
+	my $rule_ok = kex_rule_name(0x001d) eq 'x25519'
+		&& kex_rule_name(0x0017) eq 'secp256r1'
+		&& kex_rule_name(0x0019) eq 'secp521r1'
+		&& kex_rule_name(0x11ec) eq 'X25519MLKEM768'
+		&& kex_rule_name(0x11ed) eq 'SecP384r1MLKEM1024'
+		&& kex_rule_name(undef) eq ''
+		&& kex_group_name(0x0019) eq '0x0019';
+	if (!$rule_ok) {
+		print "FAIL group rule names\n";
+		$fail++;
+	}
+	return ($fail, $n);
+}
+
 sub audit_self_test {
 	my @cases = (
 		['protocol', 'SSLv3', 0, 'NEVER_USE'],
@@ -1520,6 +1985,8 @@ sub audit_self_test {
 	$fail += verbose_ext_fails();
 	my ($kex_fail, $kex_n) = kex_self_test();
 	$fail += $kex_fail;
+	my ($peel_fail, $peel_n) = audit_peel_self_test();
+	$fail += $peel_fail;
 	my @names = (
 		[key_name(0, 'ML-DSA-87'), 'ML-DSA-87'],
 		[key_name(0, 'id-ml-dsa-44'), 'id-ml-dsa-44'],
@@ -1540,7 +2007,7 @@ sub audit_self_test {
 		exit 1;
 	}
 	printf "audit checks %d\n",
-		scalar(@cases) + scalar(@equiv) + 10 + scalar(@names) + $kex_n;
+		scalar(@cases) + scalar(@equiv) + 10 + scalar(@names) + $kex_n + $peel_n;
 	return;
 }
 
@@ -1929,12 +2396,12 @@ if (@ARGV && $ARGV[0] eq '--self-test') {
 	exit 0;
 }
 
-our ($opt_c, $opt_s, $opt_r, $opt_v, $opt_S, $opt_f, $opt_n, $opt_o, $opt_q);
+our ($opt_a, $opt_c, $opt_s, $opt_r, $opt_v, $opt_S, $opt_f, $opt_n, $opt_o, $opt_q);
 my $show = invoked_as_showcert();
 if ($show) {
-	getopts('fnoqs:v') or do { usage_show(); exit 2; };
+	getopts('afnoqs:v') or do { usage_show(); exit 2; };
 } else {
-	getopts('c:S:s:r:v') or do { usage(); exit 2; };
+	getopts('ac:S:s:r:v') or do { usage(); exit 2; };
 }
 
 my @targets;
@@ -1988,6 +2455,9 @@ if (@targets) {
 		index => ($show ? 0 : 1),
 		budget_opts(),
 	);
+}
+if ($opt_a) {
+	audit_host($_) for @jobs;
 }
 if ($show) {
 	my $job = $jobs[0];

@@ -11,7 +11,7 @@
 .\" WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-.Dd December 7, 2026
+.Dd December 17, 2026
 .Dt CERTS 1
 .Os
 .Sh NAME
@@ -20,21 +20,21 @@
 .Nd report TLS certificate lifetime and algorithm advice
 .Sh SYNOPSIS
 .Nm certs
-.Op Fl v
+.Op Fl av
 .Op Fl S Ar sni
 .Op Fl c Ar conf
 .Op Fl s Ar sections
 .Op Fl r Ar regex
 .Nm certs
-.Op Fl v
+.Op Fl av
 .Op Fl S Ar sni
 .Ar host:port ...
 .Nm certs
-.Op Fl v
+.Op Fl av
 .Op Fl S Ar sni
 .Ar host port ...
 .Nm showcert
-.Op Fl fnovq
+.Op Fl afnovq
 .Op Fl s Ar sni
 .Ar host:port
 .Nm
@@ -82,6 +82,24 @@ At most one name lookup runs between waits.
 .Nm
 options:
 .Bl -tag -width "-S sni"
+.It Fl a
+Audit the protocols, ciphers, and groups the server accepts.
+Without this option each host is one connection.
+With it, a host that returned a certificate is probed again.
+Each probe sends a different ClientHello.
+For every protocol version this program can offer, the
+remaining cipher list is sent, the suite the server selects
+is recorded and removed, and the list is sent again until
+the handshake fails.
+An offer of more than one name that fails is split in half,
+so a ClientHello rejected for its length is not treated as
+accepting nothing.
+The same removal is then applied to key-exchange groups on
+the highest accepted version.
+A name this program cannot put in a ClientHello is left out,
+not reported as missing.
+A failed probe does not fail the host and does not change
+the saved snapshot.
 .It Fl c Ar conf
 Config file.
 The default is
@@ -106,6 +124,11 @@ This argument is recognized before the options above.
 .Nm showcert
 options:
 .Bl -tag -width "-s sni"
+.It Fl a
+Probe accepted protocols, ciphers, and groups, as described
+for
+.Nm certs .
+The snapshot is still taken from the first handshake.
 .It Fl f
 Print the saved snapshot text.
 On a change, the field diff is printed first.
@@ -251,10 +274,18 @@ A self-signed MD5 or SHA-1 signature is reported here.
 Under each heading the columns are
 .Ql (N)egotiated/(A)dvertised -> Best .
 .Ql N
-is the protocol version and the cipher negotiated by this handshake.
+is the protocol version and the cipher negotiated by the
+first handshake.
+With
+.Fl a
+it also includes the negotiated group.
 .Ql A
 is the public-key type and size, and the signature algorithm,
 of each certificate the server sent.
+With
+.Fl a
+it also includes each protocol, cipher, and group the later
+handshakes accepted.
 The same name is one row.
 A different size or signature is its own row.
 .Ql Best
@@ -271,13 +302,27 @@ and
 point at
 .Ql ?\& .
 .Pp
-The report is one handshake.
-It records the negotiated version and cipher, plus the keys
-and signatures on the certificates the server sent.
+Without
+.Fl a
+the report is that one handshake.
 The server's offered cipher list is not collected.
 The negotiated group is printed by
 .Fl v
-only and is not part of the security advice.
+only and is not an advice row.
+.Pp
+With
+.Fl a
+the group row uses the rule token, for example
+.Sy x25519
+or
+.Sy secp256r1 ,
+not the verbose name
+.Sy X25519
+or
+.Dq P-256 (secp256r1) .
+.Ql Best
+names what to move toward, which is the advice on which
+offered bits to disable.
 .Pp
 Algorithm categories do not change the exit status.
 .Sh SHOWCERT SNAPSHOT
@@ -380,6 +425,9 @@ One host, naming the name sent in the handshake:
 .Pp
 Compare one host with its snapshot, and print the fields:
 .Dl showcert -v www.example.com:443
+.Pp
+Audit what one host accepts:
+.Dl certs -a www.example.com:443
 .Pp
 Print the snapshot already on disk:
 .Dl showcert -n www.example.com 443
